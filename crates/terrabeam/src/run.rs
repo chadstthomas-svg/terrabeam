@@ -1591,11 +1591,15 @@ pub fn plan_fit<'a>(m: &'a Manifest, h: &hw::Hw, want: Option<u32>, fixed: Optio
         Some(q) => (vec![q], vec![]),
         None => m.quants.iter().filter(|q| q.auto).partition(|q| !lite(q)),
     };
-    // the longest context this quant + cache type leaves room for (whole 64K steps, at most max_context)
+    // Use 64K steps for auto-selection. An explicit request can use any context within the budget.
+    let context_limit = |tokens: u64| {
+        let tokens = if want.is_none() { (tokens / CTX_STEP) * CTX_STEP } else { tokens };
+        tokens.min(maxc as u64) as u32
+    };
     let cap = |q: &Quant, kv: &str| -> u32 {
         let room = budget.saturating_sub(mib(dev(q))) * 1024 * 1024;
         let t = room / per(kv).unwrap_or(u64::MAX).max(1);
-        ((t / CTX_STEP) * CTX_STEP).min(maxc as u64) as u32
+        context_limit(t)
     };
     let used = |q: &Quant, ctx: u32, kv: &str| (mib(dev(q)) + mib(per(kv).unwrap_or(0) * ctx as u64)) as f64 / 1024.0;
     // with the manifest's kv_host the cache may live in system RAM instead: the GPU keeps kv_host.gpu_bytes_per_token of each
@@ -1611,7 +1615,7 @@ pub fn plan_fit<'a>(m: &'a Manifest, h: &hw::Hw, want: Option<u32>, fixed: Optio
         let Some(kh) = kv_host else { return 0 };
         let t_gpu = budget.saturating_sub(mib(dev(q))) * 1024 * 1024 / kh.gpu_bytes_per_token.max(1);
         let t_ram = ram_budget.saturating_sub(mib(q.host_bytes)) * 1024 * 1024 / per_ram(kv).unwrap_or(u64::MAX).max(1);
-        ((t_gpu.min(t_ram) / CTX_STEP) * CTX_STEP).min(maxc as u64) as u32
+        context_limit(t_gpu.min(t_ram))
     };
     let cap_in = |q: &Quant, kv: &str, host: bool| if host { cap_host(q, kv) } else { cap(q, kv) };
     let modes: &[bool] = if kv_host.is_some() { &[false, true] } else { &[false] };
@@ -2018,6 +2022,22 @@ mod fit_tests {
         assert_eq!(fit(&m, &cpu, None), (s("Q8_0-LOOP"), 3_145_728, None));
         let note = plan_fit(&m, &gpu(24), None, None, None).note.unwrap();
         assert!(note.contains("the model supports 3145728") && note.contains("--save"), "{note}");
+    }
+
+    #[test]
+    fn explicit_short_context_fits_below_the_first_auto_step() {
+        let mut m = mb3(false);
+        let mac = hw::Hw {
+            os: "macos", arch: "aarch64", accel: hw::Accel::Metal,
+            gpus: vec![("Apple GPU (unified)".into(), 11_468)],
+            ram_mib: 16_384, gpu_free_mib: vec![], ram_avail_mib: 0,
+        };
+        m.quants[0].bytes = 8 * (1 << 30) + 768 * (1 << 20);
+        m.quants[0].host_bytes = 0;
+        let fits = plan_fit(&m, &mac, Some(16_384), None, Some("f16"));
+        assert!(fits.note.unwrap().starts_with("fitted to"));
+        let exceeds_budget = plan_fit(&m, &mac, Some(65_536), None, Some("f16"));
+        assert!(!exceeds_budget.note.unwrap().starts_with("fitted to"));
     }
 
     #[test]
