@@ -37,32 +37,28 @@ fn llama_src(m: &Manifest) -> (String, String) {
 }
 
 fn manifest_prefers_tbq4(m: &Manifest) -> bool {
-    m.kv_auto.iter().find(|k| crate::kvcache::parse(k).is_ok()).is_some_and(|k| {
-        let mut halves = k.split(':');
-        let first = halves.next().unwrap_or_default();
-        first.eq_ignore_ascii_case("tbq4_0") && halves.next().map_or(true, |second| second.eq_ignore_ascii_case(first))
-    })
+    m.kv_auto.iter().find(|k| crate::kvcache::parse(k).is_ok()).is_some_and(|k| is_symmetric_tbq4(k))
 }
 
 fn is_symmetric_tbq4(kv: &str) -> bool {
-    let mut halves = kv.split(':');
-    let first = halves.next().unwrap_or_default();
-    first.eq_ignore_ascii_case("tbq4_0") && halves.next().map_or(true, |second| second.eq_ignore_ascii_case(first))
+    kv.eq_ignore_ascii_case("tbq4_0") || kv.eq_ignore_ascii_case("tbq4_0:tbq4_0")
 }
 
 fn metal_tbq4_capable(server: &Path) -> bool {
     let out = match std::process::Command::new(server).arg("--list-devices").output() {
         Ok(o) if o.status.success() => format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
-        Err(_) => return false,
         _ => return false,
     };
     has_metal_tbq4_feature(&out)
 }
 
 fn has_metal_tbq4_feature(out: &str) -> bool {
-    out.lines().any(|line| (line.contains("MTL") || line.to_ascii_lowercase().contains("metal")) && line.split_whitespace()
-        .map(|token| token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '='))
-        .any(|token| token == "KV_CACHE_TBQ4=1"))
+    out.lines().any(|line| {
+        let Some((name, description)) = line.trim().split_once(':') else { return false };
+        let id = name.strip_prefix("MTL").or_else(|| name.strip_prefix("Metal"));
+        id.is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+            && description.split_once("; features:").is_some_and(|(_, features)| features.split_whitespace().any(|f| f == "KV_CACHE_TBQ4=1"))
+    })
 }
 
 fn cached_llama(home: &Path, h: &hw::Hw, repo: &str, tag: &str) -> Option<PathBuf> {
@@ -995,8 +991,6 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
                 bail!("the {kv} KV cache needs a llama.cpp build with {} caches; {} has none (pass --llama-server, or set \
                        llama_repo in tablinum.json)", if need == "tbqg" { "grouped TurboQuant" } else { "TurboQuant" }, server.display());
             }
-            // the fast kernels are CUDA: a CPU, Vulkan or Metal build of the same fork computes the types on llama.cpp's generic
-            // CPU paths (same answers, slower)
             let devs = if matches!(h.accel, hw::Accel::Metal) && metal_tbq4_verified {
                 String::new()
             } else {
@@ -1007,11 +1001,10 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
                     let dir = server.parent().unwrap_or(Path::new("."));
                     probe.env("LD_LIBRARY_PATH", format!("{}{}{lp}", dir.display(), if lp.is_empty() { "" } else { ":" }));
                 }
-                probe.output().map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))).unwrap_or_default()
+                probe.output().ok().filter(|o| o.status.success()).map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))).unwrap_or_default()
             };
-            if !sees_cuda(&devs) && !(matches!(h.accel, hw::Accel::Metal) && is_symmetric_tbq4(kv)
-                && (metal_tbq4_verified || has_metal_tbq4_feature(&devs)))
-            {
+            metal_tbq4_verified |= matches!(h.accel, hw::Accel::Metal) && is_symmetric_tbq4(kv) && has_metal_tbq4_feature(&devs);
+            if !sees_cuda(&devs) && !metal_tbq4_verified {
                 eprintln!("terrabeam: note - {} sees no CUDA GPU, so the {kv} KV cache runs on llama.cpp's CPU paths (same answers, \
                            slower); --kv q8_0 or f16 keeps the cache on this build's own kernels", server.display());
             }
@@ -1055,9 +1048,7 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
             }
         }
         args.extend(launch_mem_args(ctx, h.ram_mib, &h.accel, ssd_stream, &args, &a.extra));
-        if matches!(h.accel, hw::Accel::Metal) && h.ram_mib <= 16 * 1024 && over_ram_launch && ctx >= 131_072
-            && kv.as_deref().is_some_and(is_symmetric_tbq4)
-        {
+        if metal_tbq4_verified && h.ram_mib <= 16 * 1024 && over_ram_launch && ctx >= 131_072 {
             args.extend(metal_tbq4_batch_args(&args, &a.extra));
         }
         if let Some(s) = m.stretch_at(ctx as u64).filter(|_| !given(&["--rope-scaling"])) {
