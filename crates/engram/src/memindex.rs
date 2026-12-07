@@ -9,6 +9,8 @@ use std::collections::HashMap;
 pub use tantivy::tokenizer::TextAnalyzer;
 use tantivy::tokenizer::{Language, LowerCaser, RemoveLongFilter, SimpleTokenizer, Stemmer, StopWordFilter};
 
+const PAR_DENSE_MIN: usize = 1024;
+
 /// The library's lexical analysis (en_stem) plus English stop words.
 pub fn analyzer() -> TextAnalyzer {
     let b = TextAnalyzer::builder(SimpleTokenizer::default()).filter(RemoveLongFilter::limit(40)).filter(LowerCaser);
@@ -39,7 +41,9 @@ pub fn analyze_many(texts: &[&str], embed: Option<&StaticEmbed>) -> Vec<(Vec<Str
 #[derive(Default)]
 pub struct MemIndex {
     dim: usize,
-    vecs: Vec<f32>,
+    /// Per-vector symmetric i8 quantized embeddings (`len * dim`), paired with `scales`.
+    vecs: Vec<i8>,
+    scales: Vec<f32>,
     has_vec: Vec<bool>,
     doc_len: Vec<u32>,
     /// term -> (doc, term frequency), docs ascending (they are appended in order)
@@ -62,7 +66,10 @@ impl MemIndex {
 
     /// Approximate heap bytes.
     pub fn bytes(&self) -> usize {
-        self.vecs.len() * 4 + self.doc_len.len() * 5 + self.postings.iter().map(|(k, v)| k.len() + 48 + v.len() * 8).sum::<usize>()
+        self.vecs.len()
+            + self.scales.len() * 4
+            + self.doc_len.len() * 5
+            + self.postings.iter().map(|(k, v)| k.len() + 48 + v.len() * 8).sum::<usize>()
     }
 
     /// Append a document; returns its id.
@@ -74,17 +81,31 @@ impl MemIndex {
             *e = e.saturating_add(1);
         }
         for (t, n) in tf {
-            self.postings.entry(t.to_string()).or_default().push((id, n));
+            if let Some(p) = self.postings.get_mut(t) {
+                p.push((id, n));
+            } else {
+                self.postings.insert(t.to_string(), vec![(id, n)]);
+            }
         }
         self.doc_len.push(terms.len() as u32);
         self.total_len += terms.len() as u64;
         match vec.filter(|v| v.len() == self.dim && self.dim > 0) {
             Some(v) => {
-                self.vecs.extend_from_slice(v);
+                let max_abs = v.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+                if max_abs == 0.0 {
+                    self.scales.push(0.0);
+                    self.vecs.extend(std::iter::repeat_n(0i8, self.dim));
+                } else {
+                    let scale = max_abs / 127.0;
+                    let inv = 127.0 / max_abs;
+                    self.scales.push(scale);
+                    self.vecs.extend(v.iter().map(|&x| (x * inv).round().clamp(-127.0, 127.0) as i8));
+                }
                 self.has_vec.push(true);
             }
             None => {
-                self.vecs.extend(std::iter::repeat_n(0.0, self.dim));
+                self.scales.push(0.0);
+                self.vecs.extend(std::iter::repeat_n(0i8, self.dim));
                 self.has_vec.push(false);
             }
         }
@@ -105,13 +126,14 @@ impl MemIndex {
         self.total_len = self.doc_len[..n].iter().map(|&l| l as u64).sum();
         self.doc_len.truncate(n);
         self.has_vec.truncate(n);
+        self.scales.truncate(n);
         self.vecs.truncate(n * self.dim);
     }
 
     /// BM25 (k1 1.2, b 0.75) top `n` over the allowed documents, best first.
     pub fn bm25(&self, q_terms: &[String], n: usize, allow: impl Fn(u32) -> bool) -> Vec<(f32, u32)> {
         let nd = self.len() as f32;
-        if nd == 0.0 {
+        if nd == 0.0 || n == 0 {
             return vec![];
         }
         let avg = (self.total_len as f32 / nd).max(1.0);
@@ -134,22 +156,55 @@ impl MemIndex {
         top(acc.into_iter().map(|(d, s)| (s, d)).collect(), n)
     }
 
-    /// Cosine top `n` (vectors are L2-normalised) over the allowed documents that have a vector, best first.
-    pub fn dense(&self, qv: &[f32], n: usize, allow: impl Fn(u32) -> bool) -> Vec<(f32, u32)> {
-        if self.dim == 0 || qv.len() != self.dim {
+    /// Cosine top `n` (vectors are L2-normalised, stored quantized as i8) over the allowed documents that have a vector, best first.
+    pub fn dense(&self, qv: &[f32], n: usize, allow: impl Fn(u32) -> bool + Sync) -> Vec<(f32, u32)> {
+        if self.dim == 0 || qv.len() != self.dim || n == 0 {
             return vec![];
         }
-        let s: Vec<(f32, u32)> = (0..self.len())
-            .filter(|&d| self.has_vec[d] && allow(d as u32))
-            .map(|d| (dot(&self.vecs[d * self.dim..(d + 1) * self.dim], qv), d as u32))
-            .collect();
+        let s: Vec<(f32, u32)> = if self.len() >= PAR_DENSE_MIN {
+            (0..self.len())
+                .into_par_iter()
+                .filter(|&d| self.has_vec[d] && allow(d as u32))
+                .map(|d| (dot_q8(&self.vecs[d * self.dim..(d + 1) * self.dim], self.scales[d], qv), d as u32))
+                .collect()
+        } else {
+            (0..self.len())
+                .filter(|&d| self.has_vec[d] && allow(d as u32))
+                .map(|d| (dot_q8(&self.vecs[d * self.dim..(d + 1) * self.dim], self.scales[d], qv), d as u32))
+                .collect()
+        };
         top(s, n)
     }
 
-    pub fn vec(&self, d: u32) -> Option<&[f32]> {
+    pub fn vec(&self, d: u32) -> Option<Vec<f32>> {
         let d = d as usize;
-        (d < self.len() && self.has_vec[d]).then(|| &self.vecs[d * self.dim..(d + 1) * self.dim])
+        (d < self.len() && self.has_vec[d]).then(|| {
+            let scale = self.scales[d];
+            self.vecs[d * self.dim..(d + 1) * self.dim].iter().map(|&x| (x as f32) * scale).collect()
+        })
     }
+}
+
+#[inline]
+pub fn dot_q8(a: &[i8], scale: f32, b: &[f32]) -> f32 {
+    let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut ac = a.chunks_exact(8);
+    let mut bc = b.chunks_exact(8);
+    for (xa, xb) in ac.by_ref().zip(bc.by_ref()) {
+        s0 += (xa[0] as f32) * xb[0];
+        s1 += (xa[1] as f32) * xb[1];
+        s2 += (xa[2] as f32) * xb[2];
+        s3 += (xa[3] as f32) * xb[3];
+        s4 += (xa[4] as f32) * xb[4];
+        s5 += (xa[5] as f32) * xb[5];
+        s6 += (xa[6] as f32) * xb[6];
+        s7 += (xa[7] as f32) * xb[7];
+    }
+    let mut sum = (s0 + s1 + s2 + s3) + (s4 + s5 + s6 + s7);
+    for (&x, &y) in ac.remainder().iter().zip(bc.remainder()) {
+        sum += (x as f32) * y;
+    }
+    sum * scale
 }
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -211,5 +266,28 @@ mod tests {
         assert!(ix.vec(2).is_none() && ix.vec(3).is_some());
         ix.truncate(1);
         assert_eq!(ix.dense(&[0.0, 1.0, 0.0], 5, |_| true).len(), 1);
+    }
+
+    #[test]
+    fn dense_quantized_i8_parallel_keeps_recall_and_bytes() {
+        let mut ix = MemIndex::new(16);
+        let mut target = vec![0.0f32; 16];
+        target[3] = 0.8;
+        target[11] = 0.6;
+        for d in 0..1200 {
+            let mut v = vec![0.0f32; 16];
+            if d == 777 {
+                v.copy_from_slice(&target);
+            } else {
+                v[d % 16] = 0.9;
+                v[(d + 5) % 16] = -0.435;
+            }
+            ix.push(&[], Some(&v));
+        }
+        let hits = ix.dense(&target, 3, |_| true);
+        assert_eq!(hits[0].1, 777);
+        assert!((hits[0].0 - 1.0).abs() < 0.02, "quantized dot score {}", hits[0].0);
+        // 1200 docs * (16 i8 dims + 4 scale bytes + 5 doc metadata bytes) == 30,000 (< half of 76,800B f32 vectors alone)
+        assert_eq!(ix.bytes(), 1200 * (16 + 4 + 5));
     }
 }

@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Linear, Module, VarBuilder};
 use candle_transformers::models::bert::{BertModel, Config};
+use rayon::prelude::*;
 use std::path::Path;
 use tokenizers::{Tokenizer, TruncationDirection, TruncationParams, TruncationStrategy};
 
@@ -120,10 +121,17 @@ impl CrossEncoder {
 
     /// One relevance logit per passage for `q` (higher = more relevant), in input order.
     pub fn score(&self, q: &str, passages: &[&str]) -> Result<Vec<f32>> {
-        let encs = passages
-            .iter()
-            .map(|p| self.tok.encode((q, *p), true).map_err(|e| anyhow::anyhow!("{e}")))
-            .collect::<Result<Vec<_>>>()?;
+        let encs = if passages.len() >= 8 {
+            passages
+                .par_iter()
+                .map(|p| self.tok.encode((q, *p), true).map_err(|e| anyhow::anyhow!("{e}")))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            passages
+                .iter()
+                .map(|p| self.tok.encode((q, *p), true).map_err(|e| anyhow::anyhow!("{e}")))
+                .collect::<Result<Vec<_>>>()?
+        };
         let mut order: Vec<usize> = (0..encs.len()).collect();
         order.sort_by_key(|&i| encs[i].get_ids().len());
         let mut out = vec![0f32; encs.len()];

@@ -10,6 +10,7 @@
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
@@ -50,12 +51,18 @@ fn h(s: &str) -> String {
     hex::encode(&Sha256::digest(s.as_bytes())[..12])
 }
 
-pub(crate) fn text_of(m: &Value) -> String {
+pub(crate) fn text_cow(m: &Value) -> Cow<'_, str> {
     match m.get("content") {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(p)) => p.iter().filter_map(|x| x.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join("\n"),
-        _ => String::new(),
+        Some(Value::String(s)) => Cow::Borrowed(s.as_str()),
+        Some(Value::Array(p)) => {
+            Cow::Owned(p.iter().filter_map(|x| x.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join("\n"))
+        }
+        _ => Cow::Borrowed(""),
     }
+}
+
+pub(crate) fn text_of(m: &Value) -> String {
+    text_cow(m).into_owned()
 }
 
 /// Keys of an assistant message as a client would send it back.

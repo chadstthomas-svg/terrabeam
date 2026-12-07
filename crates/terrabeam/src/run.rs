@@ -139,6 +139,15 @@ pub struct HarnessArgs {
     /// do not re-rank memory notes with the cross-encoder (loaded when memory or the ledger is on)
     #[arg(long)]
     pub no_mem_rerank: bool,
+    /// do not re-rank conversation ledger excerpts with the cross-encoder (uses BM25 + static vectors + evidence)
+    #[arg(long)]
+    pub no_ledger_rerank: bool,
+    /// candidate chunks per sub-question sent to the ledger cross-encoder after RRF pre-ranking (0 = uncapped) [default: 24]
+    #[arg(long)]
+    pub ledger_cand: Option<usize>,
+    /// characters per token used by `--ledger-window` when sizing the history budget [default: 2]
+    #[arg(long)]
+    pub ledger_window_cpt: Option<usize>,
 }
 
 #[derive(clap::Args, Clone, Debug)]
@@ -321,6 +330,7 @@ pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)
         px.harness.push_str(&format!(";mem_k={mem_k}"));
     }
     px.ledger = ledger;
+    px.window_cpt = h.ledger_window_cpt.unwrap_or(2).max(1);
     if let Some(want) = spec.and_then(|s| s.id.as_deref()) {
         if want != px.harness {
             eprintln!("terrabeam: note - this model was trained in harness {want}; running it as {}", px.harness);
@@ -342,18 +352,26 @@ pub async fn load_ledger(c: &reqwest::Client, home: &Path, h: &HarnessArgs, mem:
     if mode == ledger::Mode::Off && !mem_rr {
         return Ok(None);
     }
+    let need_ce = mem_rr || (mode != ledger::Mode::Off && !h.no_ledger_rerank);
     let emb = fetch_aux(c, home, EMBED_REPO, EMBED_FILES).await?;
-    let ce = fetch_aux(c, home, CE_REPO, CE_FILES).await?;
-    let (e, x) = tokio::task::spawn_blocking(move || -> Result<(engram::embed::StaticEmbed, engram::rerank::CrossEncoder)> {
+    let ce_dir = if need_ce { Some(fetch_aux(c, home, CE_REPO, CE_FILES).await?) } else { None };
+    let (e, x) = tokio::task::spawn_blocking(move || -> Result<(engram::embed::StaticEmbed, Option<Arc<engram::rerank::CrossEncoder>>)> {
         let e = engram::embed::StaticEmbed::open(&emb.join("0_StaticEmbedding"), 256)?;
-        let threads = std::thread::available_parallelism().map(|n| n.get().clamp(2, 8)).unwrap_or(4);
-        Ok((e, engram::rerank::CrossEncoder::open_with(&ce, true, threads)?))
+        let x = match ce_dir {
+            Some(ce) => {
+                let threads = std::thread::available_parallelism().map(|n| n.get().clamp(2, 8)).unwrap_or(4);
+                Some(Arc::new(engram::rerank::CrossEncoder::open_with(&ce, true, threads)?))
+            }
+            None => None,
+        };
+        Ok((e, x))
     })
     .await??;
-    let x = Arc::new(x);
     if mem_rr {
-        mem.set_reranker(x.clone());
-        eprintln!("terrabeam: memory recall re-ranked by the cross-encoder (k {})", h.mem_k.unwrap_or(3));
+        if let Some(ref ce) = x {
+            mem.set_reranker(ce.clone());
+            eprintln!("terrabeam: memory recall re-ranked by the cross-encoder (k {})", h.mem_k.unwrap_or(3));
+        }
     }
     if mode == ledger::Mode::Off {
         return Ok(None);
@@ -372,9 +390,12 @@ pub async fn load_ledger(c: &reqwest::Client, home: &Path, h: &HarnessArgs, mem:
             _ => None,
         }),
         evidence: h.ledger_evidence.as_deref() != Some("off"),
+        rerank: !h.no_ledger_rerank,
+        cand_rerank: h.ledger_cand.unwrap_or(24),
         ..Default::default()
     };
-    let l = ledger::Ledger::new(cfg, Some(Arc::new(e)), Some(x));
+    let ledger_ce = if h.no_ledger_rerank { None } else { x };
+    let l = ledger::Ledger::new(cfg, Some(Arc::new(e)), ledger_ce);
     eprintln!(
         "terrabeam: session ledger {:?} (k {}, {}, requests from {} chars, evidence {})",
         l.cfg.mode,
@@ -1936,6 +1957,10 @@ mod spec_tests {
         assert_eq!((o.ledger, o.ledger_k), (Some(ledger::Mode::Off), Some(4)), "flags win");
         assert_eq!(o.tools.as_deref(), Some(&["library".to_string()][..]));
         assert!(with_spec(&none, None).ledger.is_none());
+        let perf = T::parse_from(["t", "--no-ledger-rerank", "--ledger-cand", "16", "--ledger-window-cpt", "4"]).h;
+        assert!(perf.no_ledger_rerank);
+        assert_eq!(perf.ledger_cand, Some(16));
+        assert_eq!(perf.ledger_window_cpt, Some(4));
     }
 }
 
