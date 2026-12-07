@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 engram = { path = "../engram", default-features = false }
+beamstore = { path = "../beamstore", default-features = false, features = ["engram-v2"] }
 anyhow = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "process", "fs", "io-util", "io-std", "time"] }
 axum = "0.8"
@@ -26,6 +27,7 @@ bytes = "1"
 unicode-normalization = "0.1"
 
 [features]
-default = ["ort"]
+default = ["ort", "duckdb"]
 ort = ["engram/ort"]
 accelerate = ["engram/accelerate"]
+duckdb = ["beamstore/duckdb-backend"]

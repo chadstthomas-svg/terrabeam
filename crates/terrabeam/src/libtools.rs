@@ -6,13 +6,14 @@
 
 use crate::{ledger, memory};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub const SEARCH: &str = "search_library";
 pub const REMEMBER: &str = "remember";
 pub const RECALL: &str = "recall";
 pub const RECALL_CONV: &str = "recall_conversation";
 pub const CALC: &str = "calculate";
+pub const TDP: &str = "tdp";
 
 /// Which of terrabeam's tools a server offers (fixed per server: the list is rendered near the start of the prompt).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21,11 +22,12 @@ pub struct ToolSet {
     pub memory: bool,
     pub conversation: bool,
     pub calc: bool,
+    pub tdp: bool,
 }
 
 impl ToolSet {
     pub fn is_empty(&self) -> bool {
-        !self.library && !self.memory && !self.conversation && !self.calc
+        !self.library && !self.memory && !self.conversation && !self.calc && !self.tdp
     }
 
     /// The harness id's `tool=` field: "library" (memory tools ride along with it, as before), "library+conversation", "none".
@@ -42,6 +44,9 @@ impl ToolSet {
         if self.calc {
             v.push("calc");
         }
+        if self.tdp {
+            v.push("tdp");
+        }
         if v.is_empty() {
             "none".into()
         } else {
@@ -49,7 +54,7 @@ impl ToolSet {
         }
     }
 
-    /// From a `--tools` list ("library,memory,conversation,calc").
+    /// From a `--tools` list ("library,memory,conversation,calc,tdp").
     pub fn parse(list: &[String]) -> anyhow::Result<Self> {
         let mut t = ToolSet::default();
         for x in list.iter().map(|s| s.trim().to_ascii_lowercase()) {
@@ -58,8 +63,9 @@ impl ToolSet {
                 "memory" => t.memory = true,
                 "conversation" => t.conversation = true,
                 "calc" | "calculator" => t.calc = true,
+                "tdp" | "sql" => t.tdp = true,
                 "none" | "" => {}
-                o => anyhow::bail!("unknown tool set {o:?} (library, memory, conversation, calc)"),
+                o => anyhow::bail!("unknown tool set {o:?} (library, memory, conversation, calc, tdp)"),
             }
         }
         Ok(t)
@@ -99,13 +105,47 @@ pub fn specs(ts: ToolSet) -> Vec<(&'static str, &'static str, Value)> {
     t
 }
 
+pub const TDP_DESC: &str = "Query the BeamStore semantic database via Terrabeam Data Protocol (TDP). Use op='sql' for read-only SELECT queries over canonical views, op='schema' to inspect columns/sample notes, or op='resolve' to normalize aliases/team codes.";
+
+pub fn tdp_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "op": { "type": "string", "enum": ["sql", "schema", "resolve"], "description": "Operation: sql (read-only SELECT), schema (inspect views/tables), resolve (normalize team/player aliases)" },
+            "query": { "type": "string", "description": "SQL SELECT query, relation name (optional for schema), or entity string (for resolve)" }
+        },
+        "required": ["op", "query"]
+    })
+}
+
+/// OpenAI `tools` entries, optionally embedding the compact semantic contract for `tdp`.
+pub fn openai_tools_with_tdp(ts: ToolSet, tdp_summary: Option<&str>) -> Vec<Value> {
+    let mut out: Vec<Value> = specs(ts)
+        .into_iter()
+        .map(|(n, d, s)| json!({"type": "function", "function": {"name": n, "description": d, "parameters": s}}))
+        .collect();
+    if ts.tdp {
+        let desc = match tdp_summary {
+            Some(s) if !s.trim().is_empty() => format!("{TDP_DESC}\n\n{s}"),
+            _ => TDP_DESC.to_string(),
+        };
+        out.push(json!({"type": "function", "function": {"name": TDP, "description": desc, "parameters": tdp_schema()}}));
+    }
+    out
+}
+
 /// OpenAI `tools` entries.
+#[cfg(test)]
 pub fn openai_tools(ts: ToolSet) -> Vec<Value> {
-    specs(ts).into_iter().map(|(n, d, s)| json!({"type": "function", "function": {"name": n, "description": d, "parameters": s}})).collect()
+    openai_tools_with_tdp(ts, None)
 }
 
 pub fn is_ours(name: &str, ts: ToolSet) -> bool {
-    (ts.library && name == SEARCH) || (ts.memory && (name == REMEMBER || name == RECALL)) || (ts.conversation && name == RECALL_CONV) || (ts.calc && name == CALC)
+    (ts.library && name == SEARCH)
+        || (ts.memory && (name == REMEMBER || name == RECALL))
+        || (ts.conversation && name == RECALL_CONV)
+        || (ts.calc && name == CALC)
+        || (ts.tdp && name == TDP)
 }
 
 /// Passages as a tool result: `[1] (table: title) text`, blank line between.
@@ -130,6 +170,12 @@ pub struct Ctx<'a> {
     pub ledger: Option<&'a ledger::Ledger>,
     pub scope: &'a str,
     pub msgs: &'a [Value],
+    /// BeamStore TDP backend (optional)
+    pub beamstore: Option<Arc<beamstore::BeamStore>>,
+    pub tdp_fmt: beamstore::frame::WireFormat,
+    pub tdp_budget: beamstore::frame::LatencyBudget,
+    pub tdp_req_id: &'a str,
+    pub turn_evidence: Option<&'a Mutex<beamstore::verify::TurnEvidence>>,
 }
 
 /// Run one tool call. Returns (result text, is_error, sources used as "table:pid").
@@ -192,6 +238,22 @@ pub async fn exec(name: &str, args: &Value, c: &Ctx<'_>) -> (String, bool, Vec<S
                 Ok(x) => (format!("{e} = {}", fmt_num(x)), false, vec![]),
                 Err(m) => (format!("cannot evaluate {e:?}: {m}"), true, vec![]),
             }
+        }
+        TDP => {
+            let Some(bs) = c.beamstore.clone() else {
+                return ("beamstore TDP is off for this request".into(), true, vec![]);
+            };
+            let args_owned = args.clone();
+            let fmt = c.tdp_fmt;
+            let budget = c.tdp_budget;
+            let req_id = c.tdp_req_id.to_string();
+            let (res, rendered) = tokio::task::block_in_place(move || bs.execute_tool_json(&args_owned, fmt, budget, &req_id));
+            if let Some(ev) = c.turn_evidence {
+                ev.lock().unwrap().record_result(&res);
+            }
+            let is_err = res.status == beamstore::frame::CoverageStatus::Error;
+            let srcs = if res.rows.is_empty() { vec![] } else { vec![res.provenance_id] };
+            (rendered, is_err, srcs)
         }
         other => (format!("unknown tool: {other}"), true, vec![]),
     }
@@ -315,7 +377,7 @@ mod tests {
 
     #[test]
     fn tool_sets_list_and_name_their_tools() {
-        let lib = ToolSet { library: true, memory: true, conversation: false, calc: false };
+        let lib = ToolSet { library: true, memory: true, conversation: false, calc: false, tdp: false };
         assert_eq!(lib.id(), "library", "the library tool with memory keeps its old harness id");
         assert_eq!(specs(lib).iter().map(|t| t.0).collect::<Vec<_>>(), vec![SEARCH, REMEMBER, RECALL]);
         let conv = ToolSet::parse(&["conversation".into()]).unwrap();

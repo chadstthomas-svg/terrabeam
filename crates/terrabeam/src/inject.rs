@@ -94,7 +94,7 @@ pub fn block_start(t: &str) -> Option<usize> {
 
 /// A block this proxy (or Rig Chat) already put into the text: at the start of a short turn, or in the last 64 KB of a long one.
 pub fn is_injected(t: &str) -> bool {
-    if t.starts_with(V1_HEAD) || t.starts_with(SOURCES_HEAD) {
+    if t.starts_with(V1_HEAD) || t.starts_with(SOURCES_HEAD) || t.starts_with("<tdp ") {
         return true;
     }
     if t.len() <= LONG {

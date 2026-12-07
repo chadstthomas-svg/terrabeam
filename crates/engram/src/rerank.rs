@@ -33,10 +33,25 @@ fn ort_env() -> Result<ort::environment::Environment> {
     Ok(e)
 }
 
+pub trait RerankerBackend: Send + Sync {
+    fn backend_name(&self) -> &'static str;
+    fn score(&self, q: &str, passages: &[&str]) -> Result<Vec<f32>>;
+}
+
 pub struct CrossEncoder {
     backend: Backend,
     tok: Tokenizer,
     pub batch: usize,
+}
+
+impl RerankerBackend for CrossEncoder {
+    fn backend_name(&self) -> &'static str {
+        CrossEncoder::backend_name(self)
+    }
+
+    fn score(&self, q: &str, passages: &[&str]) -> Result<Vec<f32>> {
+        CrossEncoder::score(self, q, passages)
+    }
 }
 
 impl CrossEncoder {

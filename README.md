@@ -7,7 +7,7 @@ conversation millions of tokens long without ever breaking the prompt cache, the
 knowledge library, and long-term notes. Everything sits behind an ordinary OpenAI-style endpoint, so it works with the
 apps you already use.
 
-**[Quick start](#quick-start)** · [Long-conversation memory](#long-conversation-memory) · [Any model, any app](#any-model-any-app) · [Every machine](#every-machine) · [Guides](docs/guides/README.md) ·
+**[Quick start](#quick-start)** · [Long-conversation memory](#long-conversation-memory) · [BeamStore & TDP](#beamstore--tdp) · [Any model, any app](#any-model-any-app) · [Every machine](#every-machine) · [Guides](docs/guides/README.md) ·
 [Staircase benchmark](bench/staircase) · [Site](https://chadstthomas-svg.github.io/terrabeam/) ·
 [Results](https://huggingface.co/spaces/tablinum/memory-belongs-to-the-harness)
 
@@ -254,6 +254,55 @@ Paper, data and interactive results: [Memory belongs to the harness](https://hug
 
 </details>
 
+## BeamStore & TDP
+
+Models querying structured datasets and Parquet warehouses fail in predictable ways: multi-round Text-to-SQL stalls on cryptic
+binder errors or historical code aliases, unfiltered tables double-count rows, JSON tool payloads burn prompt tokens on
+repeated keys and escaped UTF-8, and final answers hallucinate rounded or transposed numbers. **BeamStore** (`crates/beamstore`)
+and **Engram v2** (`crates/engram`, `schema: 2`) put a zero-copy **Terrabeam Data Protocol (TDP)** layer and typed faceted
+retrieval directly inside `terrabeam run`, `terrabeam proxy` and `terrabeam mcp`:
+
+```sh
+# Build schema:2 faceted Tantivy shards from typed JSONL records
+terrabeam index-v2 --jsonl records.jsonl --out ./engram_v2/tables/my_table
+
+# Serve semantic SQL + 0-turn faceted RAG v2 + post-flight verification behind /v1
+terrabeam proxy --upstream http://127.0.0.1:8000 \
+  --sql-catalog ./manifest.toml \
+  --engram-v2 ./engram_v2 \
+  --sql-verify
+```
+
+- **0-turn faceted RAG v2 (`X-Tdp-Mode: rag | auto`).** `schema: 2` Tantivy shards index unstemmed exact facets
+  (`entity_exact`, `season`, `role`, `team`, `record_type`, `structured_json`). A deterministic query planner splits
+  comparisons and year ranges into per-slot sub-queries, fuses BM25 + dense RRF, skips the cross-encoder on exact facet hits,
+  and injects `<tdp>` evidence into the **last user turn only** (stored in the sticky prefix cache so multi-turn chats never
+  break the prompt cache).
+- **Self-healing semantic SQL (`X-Tdp-Mode: sql | auto`).** `manifest.toml` declares canonical deduplicated views, entity/code
+  crosswalks and anti-pattern lints. Binder errors attach the referenced table's schema and a sample row; zero-row results
+  probe accent/code aliases; duplicate failing queries trip a circuit breaker.
+- **XML-TOON wire & post-flight verification (`X-Tdp-Format: toon`, `--sql-verify`).** `TdpFrame` renders raw UTF-8 XML-framed
+  TOON (~27% fewer prompt tokens than JSON, plus `tsv`, `yaml`, `json`) with a `6000`-byte cap, and `TurnEvidence` verifies
+  every number in the draft reply against retrieved cells before returning (issuing one grounded repair turn when needed,
+  reported in `x-terrabeam-verified`).
+- **Every device.** Desktop and server builds bundle DuckDB by default (`default = ["ort", "duckdb"]`); `--no-default-features`
+  builds (`ubuntu-22.04 -compat`, macOS, Windows on ARM, Android NDK) compile pure-Rust `beamstore-lite` + `engram-v2` with no
+  C++ DuckDB toolchain required.
+
+**Measured with the session ledger turned off (`X-Ledger: off`)** across three models on 1,236 structured multi-table (`D2`,
+n = 936) and multi-number (`D4`, n = 300) benchmark tasks on L40S GPUs (`11,232` evaluations, `0` errors):
+
+| Dataset | Model | Closed-book | v1 Tables / RAG | Baseline SQL | **RAG v2** (1.00 round) | **TDP SQL** (`--sql-verify`) | **TDP Auto** (~1.01 rounds) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| D2 (936) | Moon-Beam 3 | 15.2% | 61.2% | 93.0% | **95.8%** (p50 1.68 s) | **98.9%** (cw 1.1%) | **96.4%** (p50 1.61 s) |
+| D2 (936) | Gemma 4 26B-A4B | 10.4% | 57.0% | 86.9% | **95.9%** (p50 1.43 s) | **94.4%** | **96.2%** (p50 1.50 s) |
+| D2 (936) | Qwen 3.8 27B | 9.5% | 58.6% | 91.3% | **95.6%** (p50 4.40 s) | **98.6%** (cw 1.4%) | **96.3%** (p50 4.20 s) |
+| D4 (300) | Moon-Beam 3 | 0.0% | 100.0% | 82.0% | **99.7%** (299/300) | **99.7%** (299/300) | — |
+| D4 (300) | Gemma 4 26B-A4B | 0.0% | 100.0% | 23.7% | **99.3%** (298/300) | **95.0%** (285/300) | — |
+| D4 (300) | Qwen 3.8 27B | 0.0% | 99.3% | 68.7% | **99.7%** (299/300) | **99.3%** (298/300) | — |
+
+Full protocol, `manifest.toml` layout and HTTP headers: **[docs/tdp-beamstore.md](docs/tdp-beamstore.md)**.
+
 ## Reference
 
 <details>
@@ -426,9 +475,10 @@ See [DESIGN.md](DESIGN.md) for details.
 | `terrabeam run <model>` | Runs a model with the library and memory. Flags: `--quant`, `--pack`, `--tables`, `--memory`, `--no-engram`, `--library-tool`, `--client-reasoning`, `--adapter`, `--record`, `--cpu`, `--ctx`, `--kv`, `--kv-disk`, `--ssd`, `--save`, `--ledger`, `--ledger-window`, `--ledger-evidence`, `--tools`, `--engine`, `--engine-cmd`, `--engine-model`, `--hf-repo`, `--port`, `-- <engine args>` |
 | `terrabeam engines [<model>]` | Lists the engines that can serve a model here, fastest first, with the reason for each one that cannot, and the other runtimes installed; `engines install vllm\|sglang` sets one up, `engines install xe-serve` builds xe-serve for Intel Arc |
 | `terrabeam bench <model>` | Measures each engine that can run the model here and saves the result for `--engine auto` (`--engines`, `--repeats`, `--prompt-tokens`, `--gen`) |
-| `terrabeam proxy --upstream <url>` | Puts the library and memory in front of a server you already run (same flags; `--keep-reasoning` to restore reasoning; `--allow-remote-memory` for a non-local upstream) |
+| `terrabeam proxy --upstream <url>` | Puts the library, memory and BeamStore TDP (`--sql-catalog`, `--engram-v2`, `--sql-verify`) in front of a server you already run (same flags; `--keep-reasoning` to restore reasoning; `--allow-remote-memory` for a non-local upstream) |
+| `terrabeam index-v2 --jsonl <file> --out <dir>` | Builds a `schema: 2` faceted Engram v2 Tantivy shard (`bm25/` + `passages.parquet`) from typed JSONL records |
 | `terrabeam env run --tasks <file> --upstream <url>` | Runs tasks through the harness, grades them, and writes per-task solve rates |
-| `terrabeam mcp` | Runs the library (and `--memory`) as an MCP server on stdio (tools: `search_library`, `library_tables`, and `remember` / `recall` with memory) |
+| `terrabeam mcp` | Runs the library (plus `--memory` and `--sql-catalog` `tdp`) as an MCP server on stdio (tools: `search_library`, `library_tables`, `tdp`, and `remember` / `recall` with memory) |
 | `terrabeam pack <name>` | Downloads a pack ahead of time |
 | `terrabeam serve` | Runs the library as an HTTP service (`/search`, `/inject`); this is how Rig uses it |
 

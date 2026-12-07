@@ -114,6 +114,31 @@ terrabeam run unsloth/Qwen3-8B-GGUF --kv-disk                         # long con
     <figcaption>Finding versus using: handed the evidence, Moon-Beam 2 answers 99% of Staircase tasks to 3M tokens; alone, 8%.</figcaption></figure>
   </section>
 
+  <section id="beamstore">
+    <p class="kick">BeamStore · TDP · Engram v2</p>
+    <h2 class="serif">Structured data without the round-trips</h2>
+    <p class="intro">Point <code>terrabeam</code> at Parquet tables (<code>--sql-catalog</code>) or typed <code>schema: 2</code> faceted shards
+    (<code>--engram-v2</code>). Zero-turn speculative prefetch injects compact XML-TOON evidence into the last user turn while keeping the
+    prompt cache intact; complex queries escalate to self-healing semantic SQL with post-flight number verification
+    (<code>--sql-verify</code>).</p>
+    <div class="grid3" style="margin-top:24px;margin-bottom:24px">
+      <div class="card"><h3>0-turn faceted RAG v2</h3><p>Exact entity, season and role facets with RRF fusion and deterministic sub-query planning: 1.00 round, ~530 prompt tokens.</p></div>
+      <div class="card"><h3>Self-healing SQL</h3><p>Canonical views, alias crosswalks, schema + sample-row hints on binder errors, and a duplicate-query circuit breaker.</p></div>
+      <div class="card"><h3>TOON &amp; post-flight verify</h3><p>Raw UTF-8 XML-framed TOON (~27% fewer tokens than JSON) and automatic single-turn repair of unsupported numbers.</p></div>
+    </div>
+    <table>
+      <tr><th>Benchmark (<code>X-Ledger: off</code>)</th><th>Model</th><th>Closed</th><th>v1 RAG</th><th>Base SQL</th><th>RAG v2 (1 rnd)</th><th>TDP SQL</th></tr>
+      <tr><td>D2 structured stats (n = 936)</td><td>Moon-Beam 3</td><td>15.2%</td><td>61.2%</td><td>93.0%</td><td><strong>95.8%</strong> (1.68 s)</td><td><strong>98.9%</strong></td></tr>
+      <tr><td>D2 structured stats (n = 936)</td><td>Gemma 4 26B-A4B</td><td>10.4%</td><td>57.0%</td><td>86.9%</td><td><strong>95.9%</strong> (1.43 s)</td><td><strong>94.4%</strong></td></tr>
+      <tr><td>D2 structured stats (n = 936)</td><td>Qwen 3.8 27B</td><td>9.5%</td><td>58.6%</td><td>91.3%</td><td><strong>95.6%</strong> (4.40 s)</td><td><strong>98.6%</strong></td></tr>
+      <tr><td>D4 multi-number notes (n = 300)</td><td>Moon-Beam 3</td><td>0.0%</td><td>100.0%</td><td>82.0%</td><td><strong>99.7%</strong> (299/300)</td><td><strong>99.7%</strong></td></tr>
+      <tr><td>D4 multi-number notes (n = 300)</td><td>Gemma 4 26B-A4B</td><td>0.0%</td><td>100.0%</td><td>23.7%</td><td><strong>99.3%</strong> (298/300)</td><td><strong>95.0%</strong></td></tr>
+      <tr><td>D4 multi-number notes (n = 300)</td><td>Qwen 3.8 27B</td><td>0.0%</td><td>99.3%</td><td>68.7%</td><td><strong>99.7%</strong> (299/300)</td><td><strong>99.3%</strong></td></tr>
+    </table>
+    <p class="intro" style="margin-top:14px">Architecture, wire codecs, device profiles (including pure-Rust <code>--no-default-features</code> builds for Android, Windows on ARM and macOS) and HTTP headers:
+    <a href="https://github.com/chadstthomas-svg/terrabeam/blob/master/docs/tdp-beamstore.md">docs/tdp-beamstore.md</a>.</p>
+  </section>
+
   <section>
     <p class="kick">Any model, any app</p>
     <h2 class="serif">Plug it into what you already use</h2>
