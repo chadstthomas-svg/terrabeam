@@ -35,6 +35,15 @@ pub struct BenchArgs {
     pub ctx: Option<String>,
     #[arg(long)]
     pub hf_repo: Option<String>,
+    /// KV cache type to use (llama.cpp and Vulkan only)
+    #[arg(long, value_parser = crate::kvcache::parse)]
+    pub kv: Option<String>,
+    /// use this llama-server binary instead of the pinned release (llama.cpp only)
+    #[arg(long, env = "TERRABEAM_LLAMA_SERVER")]
+    pub llama_server: Option<String>,
+    /// do not load the vision projector (llama.cpp and Vulkan only)
+    #[arg(long)]
+    pub no_vision: bool,
     /// first port to try for the engines under test
     #[arg(long, default_value_t = 18990)]
     pub port: u16,
@@ -122,7 +131,36 @@ fn free_port(from: u16) -> u16 {
     (from..from + 200).find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()).unwrap_or(from)
 }
 
+fn override_args(a: &BenchArgs) -> Vec<String> {
+    let mut args = vec![];
+    if let Some(kv) = &a.kv {
+        args.extend(["--kv".into(), kv.clone()]);
+    }
+    if let Some(server) = &a.llama_server {
+        args.extend(["--llama-server".into(), server.clone()]);
+    }
+    if a.no_vision {
+        args.push("--no-vision".into());
+    }
+    args
+}
+
+fn engine_applies_overrides(e: engine::Engine, a: &BenchArgs) -> bool {
+    if a.llama_server.is_some() && e != engine::Engine::LlamaCpp {
+        return false;
+    }
+    !(a.kv.is_some() || a.no_vision) || matches!(e, engine::Engine::LlamaCpp | engine::Engine::Vulkan)
+}
+
+fn reject_custom_engine_command(value: Option<&std::ffi::OsStr>) -> Result<()> {
+    if value.is_some() {
+        bail!("terrabeam bench cannot run while TERRABEAM_ENGINE_CMD is set; unset it to benchmark the ranked engines");
+    }
+    Ok(())
+}
+
 pub async fn bench(a: BenchArgs) -> Result<()> {
+    reject_custom_engine_command(std::env::var_os("TERRABEAM_ENGINE_CMD").as_deref())?;
     let exe = std::env::current_exe()?;
     let home = fetch::home();
     let mut pass: Vec<String> = vec![];
@@ -131,6 +169,12 @@ pub async fn bench(a: BenchArgs) -> Result<()> {
             pass.extend([k.to_string(), v.clone()]);
         }
     }
+    let overrides = override_args(&a);
+    let persist = overrides.is_empty();
+    pass.extend(overrides);
+    if !persist {
+        eprintln!("terrabeam bench: custom runtime, cache, or vision settings active. Printing measurements only");
+    }
     // the candidates, from the same ranking `run` uses
     let out = std::process::Command::new(&exe).args(["engines", &a.model, "--json"]).args(&pass).output()?;
     let list: Vec<Value> = serde_json::from_slice(&out.stdout).with_context(|| format!("terrabeam engines: {}", String::from_utf8_lossy(&out.stderr)))?;
@@ -138,9 +182,13 @@ pub async fn bench(a: BenchArgs) -> Result<()> {
     let todo: Vec<&Value> = list
         .iter()
         .filter(|c| c["ok"] == true)
+        .filter(|c| c["engine"].as_str().and_then(engine::Engine::parse).is_some_and(|e| engine_applies_overrides(e, &a)))
         .filter(|c| want.is_empty() || want.iter().any(|w| engine::Engine::parse(w).map(|e| e.name()) == c["engine"].as_str()))
         .collect();
     if todo.is_empty() {
+        if !persist {
+            bail!("no eligible engine for the requested benchmark overrides");
+        }
         bail!("no engine to measure (terrabeam engines {} shows why)", a.model);
     }
     let c = reqwest::Client::builder().timeout(Duration::from_secs(3600)).build()?;
@@ -213,26 +261,30 @@ pub async fn bench(a: BenchArgs) -> Result<()> {
         stop(&mut child).await;
         match res {
             Ok(m) => {
-                let key = cand["key"].as_str().unwrap_or("").to_string();
-                engine::save_measurement(&home, &key, e, m.clone())?;
+                if persist {
+                    let key = cand["key"].as_str().unwrap_or("");
+                    engine::save_measurement(&home, key, e, m.clone())?;
+                }
                 rows.push((name, m));
             }
             Err(err) => eprintln!("terrabeam bench: {name}: {err:#}"),
         }
     }
     rows.sort_by(|x, y| y.1.turn_tps.total_cmp(&x.1.turn_tps));
-    // the pick uses every measurement saved for this model here, from this run and earlier ones
-    let saved: Vec<(engine::Engine, String)> = list
-        .iter()
-        .filter_map(|c| Some((engine::Engine::parse(c["engine"].as_str()?)?, c["key"].as_str()?.to_string())))
-        .collect();
-    let best = engine::measured_for(&home, &saved).into_iter().max_by(|x, y| x.1.total_cmp(&y.1));
     println!("{:<10} {:>12} {:>12} {:>12} {:>20}", "engine", "turn tok/s", "prefill/s", "decode/s", "follow-up 1st token");
     for (n, m) in &rows {
         println!("{n:<10} {:>12.0} {:>12.0} {:>12.1} {:>18.2} s", m.turn_tps, m.prefill_tps, m.decode_tps, m.cached_ttft_s);
     }
-    if let Some((e, tps)) = best {
-        println!("saved to {}; `terrabeam run {}` now picks {} ({tps:.0} tok/s)", home.join("engines.json").display(), a.model, e.name());
+    if persist {
+        // the pick uses every measurement saved for this model here, from this run and earlier ones
+        let saved: Vec<(engine::Engine, String)> = list
+            .iter()
+            .filter_map(|c| Some((engine::Engine::parse(c["engine"].as_str()?)?, c["key"].as_str()?.to_string())))
+            .collect();
+        let best = engine::measured_for(&home, &saved).into_iter().max_by(|x, y| x.1.total_cmp(&y.1));
+        if let Some((e, tps)) = best {
+            println!("saved to {}; `terrabeam run {}` now picks {} ({tps:.0} tok/s)", home.join("engines.json").display(), a.model, e.name());
+        }
     }
     Ok(())
 }
@@ -251,6 +303,15 @@ fn chrono_now() -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn args() -> BenchArgs {
+        BenchArgs {
+            model: "test/model".into(), engines: vec![], prompt_tokens: 10, gen: 2, repeats: 1,
+            quant: None, ctx: None, hf_repo: None, kv: None, llama_server: None, no_vision: false, port: 1234,
+        }
+    }
+
     #[test]
     fn prompts_differ_by_seed_and_scale_with_length() {
         let a = super::prompt(4096, 1);
@@ -259,5 +320,35 @@ mod tests {
         let words = a.split_whitespace().count();
         assert!((2400..3400).contains(&words), "{words}");
         assert!(super::prompt(1024, 1).len() < a.len() / 3);
+    }
+
+    #[test]
+    fn comparison_overrides_propagate_filter_and_disable_saving() {
+        let mut a = args();
+        a.kv = Some("q8_0".into());
+        a.llama_server = Some("/tmp/llama server".into());
+        a.no_vision = true;
+        assert_eq!(override_args(&a), ["--kv", "q8_0", "--llama-server", "/tmp/llama server", "--no-vision"]);
+        assert!(!engine_applies_overrides(engine::Engine::Vulkan, &a));
+        assert!(engine_applies_overrides(engine::Engine::LlamaCpp, &a));
+        assert!(!engine_applies_overrides(engine::Engine::Vllm, &a));
+
+        a.llama_server = None;
+        assert!(engine_applies_overrides(engine::Engine::Vulkan, &a));
+        assert!(!engine_applies_overrides(engine::Engine::Vllm, &a));
+        a.kv = None;
+        assert_eq!(override_args(&a), ["--no-vision"]);
+        assert!(!engine_applies_overrides(engine::Engine::Vllm, &a));
+        a.no_vision = false;
+        assert!(override_args(&a).is_empty());
+        assert!(engine_applies_overrides(engine::Engine::Vllm, &a));
+    }
+
+    #[test]
+    fn bench_rejects_inherited_custom_engine_command() {
+        use std::ffi::OsStr;
+        assert!(reject_custom_engine_command(None).is_ok());
+        let err = reject_custom_engine_command(Some(OsStr::new("my-wrapper --model {model}"))).unwrap_err();
+        assert!(err.to_string().contains("TERRABEAM_ENGINE_CMD"));
     }
 }
