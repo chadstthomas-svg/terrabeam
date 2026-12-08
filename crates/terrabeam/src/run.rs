@@ -36,8 +36,15 @@ fn llama_src(m: &Manifest) -> (String, String) {
     (repo, tag)
 }
 
+const METAL_TBQ4_VISION_QUALIFIED_MAX_CTX: u32 = 65_536;
+
 fn manifest_prefers_tbq4(m: &Manifest) -> bool {
     m.kv_auto.iter().find(|k| crate::kvcache::parse(k).is_ok()).is_some_and(|k| is_symmetric_tbq4(k))
+}
+
+fn metal_tbq4_auto_eligible(m: &Manifest, planned: &Manifest, ctx: u32) -> bool {
+    // Vision-loaded Metal TBQ4 is currently qualified through 64K (see llama.cpp#4); text-only / --no-vision runs at any context.
+    manifest_prefers_tbq4(m) && !(planned.mmproj.is_some() && ctx > METAL_TBQ4_VISION_QUALIFIED_MAX_CTX)
 }
 
 fn is_symmetric_tbq4(kv: &str) -> bool {
@@ -748,10 +755,11 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     }
     let chosen = if custom { engine::Engine::Custom } else { engine::choose(&cands, forced).map_err(|e| anyhow::anyhow!(e))? };
     let mut metal_tbq4_verified = false;
-    // A verified Metal TBQ4 backend may replace the planner's automatic cache choice at the same quant and context.
+    // A verified Metal TBQ4 backend may replace the planner's automatic cache choice at the same quant and context
+    // (capped at 64K when vision is loaded until 128K multimodal Metal TBQ4 is qualified; explicit --kv still overrides).
     // Dry runs inspect only a caller-supplied or already cached server; they never fetch one just to make this decision.
     if chosen == engine::Engine::LlamaCpp && matches!(h.accel, hw::Accel::Metal) && kv_user.is_none()
-        && manifest_prefers_tbq4(&m)
+        && metal_tbq4_auto_eligible(&m, planned, ctx)
     {
         let (repo, tag) = llama_src(&m);
         let probe_server = if let Some(p) = &a.llama_server { Some(p.clone()) }
@@ -1246,13 +1254,21 @@ fn launch_mem_args(ctx: u32, ram_mib: u64, accel: &hw::Accel, ssd_stream: bool, 
     }
 }
 
+fn env_nonempty(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty())
+}
+
 fn metal_tbq4_batch_args(existing: &[String], extra: &[String]) -> Vec<String> {
+    metal_tbq4_batch_args_with_env(existing, extra, env_nonempty("LLAMA_ARG_BATCH"), env_nonempty("LLAMA_ARG_UBATCH"))
+}
+
+fn metal_tbq4_batch_args_with_env(existing: &[String], extra: &[String], batch_env: bool, ubatch_env: bool) -> Vec<String> {
     let has = |names: &[&str]| existing.iter().chain(extra.iter()).any(|x| {
         names.contains(&x.as_str()) || names.iter().any(|n| x.starts_with(&format!("{n}=")))
     });
     let mut out = Vec::new();
-    if !has(&["-b", "--batch-size"]) { out.extend(["-b".into(), "512".into()]); }
-    if !has(&["-ub", "--ubatch-size"]) { out.extend(["-ub".into(), "64".into()]); }
+    if !batch_env && !has(&["-b", "--batch-size"]) { out.extend(["-b".into(), "512".into()]); }
+    if !ubatch_env && !has(&["-ub", "--ubatch-size"]) { out.extend(["-ub".into(), "64".into()]); }
     out
 }
 
@@ -2124,6 +2140,12 @@ mod fit_tests {
         let mut m = mb2();
         m.kv_auto = vec!["tbq4_0".into(), "q8_0".into()];
         assert!(manifest_prefers_tbq4(&m));
+        assert!(metal_tbq4_auto_eligible(&m, &m, 131_072));
+        let mut seeing = m.clone();
+        seeing.mmproj = Some(crate::manifest::FileSpec { file: "mmproj.gguf".into(), bytes: 1_000_000, sha256: None });
+        assert!(metal_tbq4_auto_eligible(&seeing, &seeing, 65_536));
+        assert!(!metal_tbq4_auto_eligible(&seeing, &seeing, 131_072));
+        assert!(metal_tbq4_auto_eligible(&seeing, &m, 131_072)); // --no-vision clears planned.mmproj
         m.kv_auto = vec!["q8_0".into(), "tbq4_0".into()];
         assert!(!manifest_prefers_tbq4(&m));
         assert!(is_symmetric_tbq4("tbq4_0"));
@@ -2447,8 +2469,10 @@ mod fit_tests {
         assert_eq!(c, vec!["--load-mode", "mmap", "--lazy-mode", "on", "--no-repack", "-np", "1", "--cache-ram", "4096"]);
         let d = launch_mem_args(1_048_576, 64 * 1024, &hw::Accel::Cpu, false, &[], &[]);
         assert_eq!(d, vec!["-np", "1", "--cache-ram", "16384"]);
-        assert_eq!(metal_tbq4_batch_args(&[], &[]), vec!["-b", "512", "-ub", "64"]);
-        assert_eq!(metal_tbq4_batch_args(&["-b".into(), "256".into()], &["--ubatch-size=32".into()]), Vec::<String>::new());
+        assert_eq!(metal_tbq4_batch_args_with_env(&[], &[], false, false), vec!["-b", "512", "-ub", "64"]);
+        assert_eq!(metal_tbq4_batch_args_with_env(&[], &[], false, true), vec!["-b", "512"]);
+        assert_eq!(metal_tbq4_batch_args_with_env(&[], &[], true, false), vec!["-ub", "64"]);
+        assert_eq!(metal_tbq4_batch_args_with_env(&["-b".into(), "256".into()], &["--ubatch-size=32".into()], false, false), Vec::<String>::new());
     }
 
     #[test]
