@@ -2,10 +2,11 @@
 
 # terrabeam
 
-**terrabeam** runs a language model on your own computer with the memory around it: a session ledger that remembers a
-conversation millions of tokens long without ever breaking the prompt cache, the [Tablinum](https://huggingface.co/tablinum)
-knowledge library, and long-term notes. Everything sits behind an ordinary OpenAI-style endpoint, so it works with the
-apps you already use.
+**terrabeam** runs a language model on your own computer with the memory and structured data layer around it: a session &
+evidence ledger that remembers conversations millions of tokens long without breaking the prompt cache, **BeamStore & TDP** for
+zero-turn faceted search and verified semantic SQL over tables, **TurboTerraKV** tiered KV/disk offloading, and the
+[Tablinum](https://huggingface.co/tablinum) knowledge library. Everything sits behind an ordinary OpenAI-style endpoint, so
+it works with the apps you already use.
 
 **[Quick start](#quick-start)** · [Long-conversation memory](#long-conversation-memory) · [BeamStore & TDP](#beamstore--tdp) · [Any model, any app](#any-model-any-app) · [Every machine](#every-machine) · [Guides](docs/guides/README.md) ·
 [Staircase benchmark](bench/staircase) · [Site](https://chadstthomas-svg.github.io/terrabeam/) ·
@@ -17,6 +18,7 @@ apps you already use.
 | :--- | :--- |
 | Chat with a model, with memory and the library | `terrabeam run tablinum/Moon-Beam-2-8B-A1B-GGUF` |
 | Give any GGUF model long-conversation memory | `terrabeam run unsloth/Qwen3-8B-GGUF --ledger auto` |
+| Query Parquet warehouses & faceted shards via TDP | `terrabeam proxy --upstream http://127.0.0.1:8000 --sql-catalog ./manifest.toml --engram-v2 ./engram_v2 --sql-verify` |
 | Add memory and the library to a server you already run | `terrabeam proxy --upstream http://127.0.0.1:8000` |
 | Give a coding agent the library | `terrabeam mcp --pack agent` |
 
@@ -221,9 +223,15 @@ terrabeam run unsloth/Qwen3-8B-GGUF --ledger auto --ledger-window 64K  # convers
   approval"). For each question it adds, ahead of the excerpts, the **current value** of what is asked with the turn it comes
   from and the values it replaced, and computes sums, differences and "top N by amount" rankings itself. Rule-based, on the
   CPU, incremental like the index. On by default; `--ledger-evidence off` or header `X-Ledger-Evidence: off` turns it off.
-  On the workbench benchmark (six departments, 8K to 256K tokens, held-out seed), Moon-Beam 2 answers 89.6% with it against
-  65.0% with excerpts alone (paired, n = 432): calculations 19% → 92%, deliverables built from current values 30% → 80%,
-  corrected values 64% → 90%.
+  On the **Enterprise Workbench** benchmark (six departments, 8K to 256K tokens, paired, `n = 432`):
+
+  | Model | Without Evidence Ledger | **With Evidence Ledger** | Key category gains |
+  |---|---:|---:|---|
+  | Moon-Beam 2 (8B-A1B) | 65.0% *(excerpts alone)* | **89.6%** *(+24.6 pp)* | Calculations 19% → 92%; Deliverables 30% → 80%; Updates 64% → 90% |
+  | Moon-Beam 3 (35B-A3B) | 91.2% *(model alone)* | **96.8%** *(+5.6 pp)* | Calculations 88.9% → 100.0%; Deliverables 88.6% → 97.1%; Updates 85.6% → 96.9% |
+  | Ornith-1.5-9B (9B dense) | 81.3% *(model alone)* | **97.5%** *(+16.2 pp)* | Calculations 33.3% → 100.0%; Deliverables 80.0% → 100.0%; 0 refusals across all arms |
+
+![Enterprise Workbench accuracy before and after the Terrabeam evidence ledger across Moon-Beam 2, Moon-Beam 3 and Ornith-1.5-9B](assets/workbench-evidence-ledger.png)
 
 **Measured on [Staircase](bench/staircase)**, a business conversation that grows from 8K tokens to each model's maximum context,
 with every task asked three ways on the same cached history: the model alone, through the ledger, and with the gold evidence
@@ -290,7 +298,12 @@ terrabeam proxy --upstream http://127.0.0.1:8000 \
   C++ DuckDB toolchain required.
 
 **Measured with the session ledger turned off (`X-Ledger: off`)** across three models on 1,236 structured multi-table (`D2`,
-n = 936) and multi-number (`D4`, n = 300) benchmark tasks on L40S GPUs (`11,232` evaluations, `0` errors):
+n = 936) and multi-number (`D4`, n = 300) benchmark tasks on L40S GPUs (`11,232` evaluations, `0` errors) — lifting single-turn
+accuracy **+34 to +39 points over v1 RAG** while cutting median latency **1.8×–2.6×** and prompt tokens **~2.7×** versus multi-round SQL:
+
+![BeamStore and TDP accuracy across Moon-Beam 3, Gemma 4 and Qwen 3.8 on D2 and D4](assets/beamstore-tdp-accuracy.png)
+
+![Zero-turn RAG v2 and TDP Auto median latency and prompt token efficiency compared to multi-round SQL](assets/tdp-latency-tokens.png)
 
 | Dataset | Model | Closed-book | v1 Tables / RAG | Baseline SQL | **RAG v2** (1.00 round) | **TDP SQL** (`--sql-verify`) | **TDP Auto** (~1.01 rounds) |
 |---|---|---:|---:|---:|---:|---:|---:|

@@ -112,6 +112,8 @@ terrabeam run unsloth/Qwen3-8B-GGUF --kv-disk                         # long con
     <figcaption>One business conversation growing from 8K tokens to each model's maximum context; ten tasks per step. Shaded and dashed: past the native window, through a 64K sliding window.</figcaption></figure>
     <figure style="margin-top:22px"><img src="assets/finding-vs-using.png" alt="Finding versus using on Staircase and Staircase-MSP development conversations.">
     <figcaption>Finding versus using: handed the evidence, Moon-Beam 2 answers 99% of Staircase tasks to 3M tokens; alone, 8%.</figcaption></figure>
+    <figure style="margin-top:22px"><img src="assets/workbench-evidence-ledger.png" alt="Enterprise Workbench accuracy with and without the Terrabeam evidence ledger across Moon-Beam 2, Moon-Beam 3 and Ornith-1.5-9B.">
+    <figcaption>Enterprise Workbench (8K–256K across 6 departments, n = 432): the CPU evidence ledger resolves updates, workflows, and arithmetic without breaking the prompt cache.</figcaption></figure>
   </section>
 
   <section id="beamstore">
@@ -135,6 +137,10 @@ terrabeam run unsloth/Qwen3-8B-GGUF --kv-disk                         # long con
       <tr><td>D4 multi-number notes (n = 300)</td><td>Gemma 4 26B-A4B</td><td>0.0%</td><td>100.0%</td><td>23.7%</td><td><strong>99.3%</strong> (298/300)</td><td><strong>95.0%</strong></td></tr>
       <tr><td>D4 multi-number notes (n = 300)</td><td>Qwen 3.8 27B</td><td>0.0%</td><td>99.3%</td><td>68.7%</td><td><strong>99.7%</strong> (299/300)</td><td><strong>99.3%</strong></td></tr>
     </table>
+    <figure style="margin-top:24px"><img src="assets/beamstore-tdp-accuracy.png" alt="BeamStore and TDP accuracy across Moon-Beam 3, Gemma 4 and Qwen 3.8 on D2 and D4.">
+    <figcaption>Structured data accuracy (X-Ledger: off, 11,232 evaluations, 0 errors): Engram v2 RAG reaches 95.6–95.9% (D2) and 99.3–99.7% (D4) in 1.00 round; TDP SQL reaches 98.9% on D2.</figcaption></figure>
+    <figure style="margin-top:22px"><img src="assets/tdp-latency-tokens.png" alt="Zero-turn RAG v2 and TDP Auto median latency and prompt token savings compared to multi-round SQL.">
+    <figcaption>Median latency (1.43–1.68 s vs. 3.26–7.66 s) and mean prompt tokens (~530 vs. ~1,437–1,613) on D2 (n = 936).</figcaption></figure>
     <p class="intro" style="margin-top:14px">Architecture, wire codecs, device profiles (including pure-Rust <code>--no-default-features</code> builds for Android, Windows on ARM and macOS) and HTTP headers:
     <a href="https://github.com/chadstthomas-svg/terrabeam/blob/master/docs/tdp-beamstore.md">docs/tdp-beamstore.md</a>.</p>
   </section>
