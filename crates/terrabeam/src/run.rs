@@ -36,6 +36,46 @@ fn llama_src(m: &Manifest) -> (String, String) {
     (repo, tag)
 }
 
+const METAL_TBQ4_VISION_QUALIFIED_MAX_CTX: u32 = 65_536;
+
+fn manifest_prefers_tbq4(m: &Manifest) -> bool {
+    m.kv_auto.iter().find(|k| crate::kvcache::parse(k).is_ok()).is_some_and(|k| is_symmetric_tbq4(k))
+}
+
+fn metal_tbq4_auto_eligible(m: &Manifest, planned: &Manifest, ctx: u32) -> bool {
+    // Vision-loaded Metal TBQ4 is currently qualified through 64K (see llama.cpp#4); text-only / --no-vision runs at any context.
+    manifest_prefers_tbq4(m) && !(planned.mmproj.is_some() && ctx > METAL_TBQ4_VISION_QUALIFIED_MAX_CTX)
+}
+
+fn is_symmetric_tbq4(kv: &str) -> bool {
+    kv.eq_ignore_ascii_case("tbq4_0") || kv.eq_ignore_ascii_case("tbq4_0:tbq4_0")
+}
+
+fn metal_tbq4_capable(server: &Path) -> bool {
+    let out = match std::process::Command::new(server).arg("--list-devices").output() {
+        Ok(o) if o.status.success() => format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+        _ => return false,
+    };
+    has_metal_tbq4_feature(&out)
+}
+
+fn has_metal_tbq4_feature(out: &str) -> bool {
+    out.lines().any(|line| {
+        let Some((name, description)) = line.trim().split_once(':') else { return false };
+        let id = name.strip_prefix("MTL").or_else(|| name.strip_prefix("Metal"));
+        id.is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+            && description.split_once("; features:").is_some_and(|(_, features)| features.split_whitespace().any(|f| f == "KV_CACHE_TBQ4=1"))
+    })
+}
+
+fn cached_llama(home: &Path, h: &hw::Hw, repo: &str, tag: &str) -> Option<PathBuf> {
+    let base = if repo == DEFAULT_LLAMA_REPO { home.join("llama.cpp") } else { home.join("llama.cpp").join(repo.replace('/', "--")) };
+    std::iter::once(hw::llama_assets(h, tag)).chain(hw::llama_asset_fallbacks(h, tag)).find_map(|assets| {
+        let exe = base.join(assets[0].trim_end_matches(".tar.gz").trim_end_matches(".zip")).join("llama-server");
+        exe.is_file().then_some(exe)
+    })
+}
+
 /// Engram + memory options shared by run, proxy and mcp.
 #[derive(clap::Args, Clone, Debug)]
 pub struct LibArgs {
@@ -639,11 +679,8 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     } else {
         &m
     };
-    let fit = plan_fit(planned, &h, want_ctx, fixed, kv_user.as_deref());
-    let (q, ctx, kv, kv_in_ram) = (fit.quant.clone(), fit.ctx, fit.kv, fit.host);
-    if let Some(n) = &fit.note {
-        eprintln!("terrabeam: {n}");
-    }
+    let mut fit = plan_fit(planned, &h, want_ctx, fixed, kv_user.as_deref());
+    let (q, ctx, mut kv, mut kv_in_ram) = (fit.quant.clone(), fit.ctx, fit.kv, fit.host);
     let ad = match &a.adapter {
         Some(n) => Some(m.adapters.iter().find(|x| x.name.eq_ignore_ascii_case(n)).with_context(|| {
             format!("no adapter {n} (have: {})", if m.adapters.is_empty() { "none".to_string() } else { m.adapters.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", ") })
@@ -717,6 +754,29 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
         return Ok(());
     }
     let chosen = if custom { engine::Engine::Custom } else { engine::choose(&cands, forced).map_err(|e| anyhow::anyhow!(e))? };
+    let mut metal_tbq4_verified = false;
+    // A verified Metal TBQ4 backend may replace the planner's automatic cache choice at the same quant and context
+    // (capped at 64K when vision is loaded until 128K multimodal Metal TBQ4 is qualified; explicit --kv still overrides).
+    // Dry runs inspect only a caller-supplied or already cached server; they never fetch one just to make this decision.
+    if chosen == engine::Engine::LlamaCpp && matches!(h.accel, hw::Accel::Metal) && kv_user.is_none()
+        && metal_tbq4_auto_eligible(&m, planned, ctx)
+    {
+        let (repo, tag) = llama_src(&m);
+        let probe_server = if let Some(p) = &a.llama_server { Some(p.clone()) }
+            else { cached_llama(&home, &h, &repo, &tag) };
+        let probe_server = match probe_server {
+            Some(p) => Some(p),
+            None if !a.dry_run => Some(ensure_llama(&c, &home, &h, &repo, &tag).await?),
+            None => None,
+        };
+        if probe_server.as_deref().is_some_and(metal_tbq4_capable) {
+            metal_tbq4_verified = true;
+            fit = plan_fit(planned, &h, Some(ctx), Some(&q), Some("tbq4_0"));
+            kv = fit.kv.clone();
+            kv_in_ram = fit.host;
+        }
+    }
+    if let Some(n) = &fit.note { eprintln!("terrabeam: {n}"); }
     let why = match (custom, rt) {
         (true, Some(r)) if a.engine_cmd.is_none() => format!("{}: {}", r.name, r.about),
         (true, _) => format!("--engine-cmd {}", a.engine_cmd.as_deref().unwrap_or_default()),
@@ -889,6 +949,7 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
         let gguf = files.get(&q, &c).await?;
         let gpu = matches!(h.accel, hw::Accel::Cuda { .. } | hw::Accel::Metal | hw::Accel::Vulkan | hw::Accel::Adreno);
         let over_ram = past_ram_note(&h, &q, &gguf, a.ssd, &a.extra);
+        let over_ram_launch = over_ram.is_some();
         let ssd_stream = a.ssd || over_ram.is_some();
         if let Some(n) = over_ram {
             eprintln!("terrabeam: {n}");
@@ -938,17 +999,20 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
                 bail!("the {kv} KV cache needs a llama.cpp build with {} caches; {} has none (pass --llama-server, or set \
                        llama_repo in tablinum.json)", if need == "tbqg" { "grouped TurboQuant" } else { "TurboQuant" }, server.display());
             }
-            // the fast kernels are CUDA: a CPU, Vulkan or Metal build of the same fork computes the types on llama.cpp's generic
-            // CPU paths (same answers, slower)
-            let mut probe = std::process::Command::new(&server);
-            probe.arg("--list-devices");
-            if matches!(h.os, "linux" | "android") {
-                let lp = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
-                let dir = server.parent().unwrap_or(Path::new("."));
-                probe.env("LD_LIBRARY_PATH", format!("{}{}{lp}", dir.display(), if lp.is_empty() { "" } else { ":" }));
-            }
-            let devs = probe.output().map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))).unwrap_or_default();
-            if !sees_cuda(&devs) {
+            let devs = if matches!(h.accel, hw::Accel::Metal) && metal_tbq4_verified {
+                String::new()
+            } else {
+                let mut probe = std::process::Command::new(&server);
+                probe.arg("--list-devices");
+                if matches!(h.os, "linux" | "android") {
+                    let lp = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+                    let dir = server.parent().unwrap_or(Path::new("."));
+                    probe.env("LD_LIBRARY_PATH", format!("{}{}{lp}", dir.display(), if lp.is_empty() { "" } else { ":" }));
+                }
+                probe.output().ok().filter(|o| o.status.success()).map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))).unwrap_or_default()
+            };
+            metal_tbq4_verified |= matches!(h.accel, hw::Accel::Metal) && is_symmetric_tbq4(kv) && has_metal_tbq4_feature(&devs);
+            if !sees_cuda(&devs) && !metal_tbq4_verified {
                 eprintln!("terrabeam: note - {} sees no CUDA GPU, so the {kv} KV cache runs on llama.cpp's CPU paths (same answers, \
                            slower); --kv q8_0 or f16 keeps the cache on this build's own kernels", server.display());
             }
@@ -992,6 +1056,9 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
             }
         }
         args.extend(launch_mem_args(ctx, h.ram_mib, &h.accel, ssd_stream, &args, &a.extra));
+        if metal_tbq4_verified && h.ram_mib <= 16 * 1024 && over_ram_launch && ctx >= 131_072 {
+            args.extend(metal_tbq4_batch_args(&args, &a.extra));
+        }
         if let Some(s) = m.stretch_at(ctx as u64).filter(|_| !given(&["--rope-scaling"])) {
             args.extend(llama_stretch_args(&s));
         }
@@ -1185,6 +1252,24 @@ fn launch_mem_args(ctx: u32, ram_mib: u64, accel: &hw::Accel, ssd_stream: bool, 
     } else {
         long_ctx_args(ctx, ram_mib, extra)
     }
+}
+
+fn env_nonempty(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty())
+}
+
+fn metal_tbq4_batch_args(existing: &[String], extra: &[String]) -> Vec<String> {
+    metal_tbq4_batch_args_with_env(existing, extra, env_nonempty("LLAMA_ARG_BATCH"), env_nonempty("LLAMA_ARG_UBATCH"))
+}
+
+fn metal_tbq4_batch_args_with_env(existing: &[String], extra: &[String], batch_env: bool, ubatch_env: bool) -> Vec<String> {
+    let has = |names: &[&str]| existing.iter().chain(extra.iter()).any(|x| {
+        names.contains(&x.as_str()) || names.iter().any(|n| x.starts_with(&format!("{n}=")))
+    });
+    let mut out = Vec::new();
+    if !batch_env && !has(&["-b", "--batch-size"]) { out.extend(["-b".into(), "512".into()]); }
+    if !ubatch_env && !has(&["-ub", "--ubatch-size"]) { out.extend(["-ub".into(), "64".into()]); }
+    out
 }
 
 /// llama-server options for a long context (> 256K), unless given after `--`: one slot (the whole context for one
@@ -2051,6 +2136,28 @@ mod fit_tests {
     }
 
     #[test]
+    fn tbq4_auto_selection_requires_first_preference_and_verified_metal_row() {
+        let mut m = mb2();
+        m.kv_auto = vec!["tbq4_0".into(), "q8_0".into()];
+        assert!(manifest_prefers_tbq4(&m));
+        assert!(metal_tbq4_auto_eligible(&m, &m, 131_072));
+        let mut seeing = m.clone();
+        seeing.mmproj = Some(crate::manifest::FileSpec { file: "mmproj.gguf".into(), bytes: 1_000_000, sha256: None });
+        assert!(metal_tbq4_auto_eligible(&seeing, &seeing, 65_536));
+        assert!(!metal_tbq4_auto_eligible(&seeing, &seeing, 131_072));
+        assert!(metal_tbq4_auto_eligible(&seeing, &m, 131_072)); // --no-vision clears planned.mmproj
+        m.kv_auto = vec!["q8_0".into(), "tbq4_0".into()];
+        assert!(!manifest_prefers_tbq4(&m));
+        assert!(is_symmetric_tbq4("tbq4_0"));
+        assert!(is_symmetric_tbq4("tbq4_0:TBQ4_0"));
+        assert!(!is_symmetric_tbq4("tbq4_0:tbq3_0"));
+        assert!(has_metal_tbq4_feature("  MTL0: Apple M4; features: KV_CACHE_TBQ4=1 EMBED_LIBRARY=1"));
+        assert!(has_metal_tbq4_feature(" Metal0: Apple M4; features: KV_CACHE_TBQ4=1"));
+        assert!(!has_metal_tbq4_feature("CUDA0: NVIDIA; features: KV_CACHE_TBQ4=1"));
+        assert!(!has_metal_tbq4_feature("MTL0: Apple M4; features: KV_CACHE_TBQ4=0"));
+    }
+
+    #[test]
     fn ctx_arguments() {
         assert_eq!(parse_ctx("2M"), Ok(CtxArg::Tokens(2_097_152)));
         assert_eq!(parse_ctx("3m"), Ok(CtxArg::Tokens(3_145_728)));
@@ -2362,6 +2469,10 @@ mod fit_tests {
         assert_eq!(c, vec!["--load-mode", "mmap", "--lazy-mode", "on", "--no-repack", "-np", "1", "--cache-ram", "4096"]);
         let d = launch_mem_args(1_048_576, 64 * 1024, &hw::Accel::Cpu, false, &[], &[]);
         assert_eq!(d, vec!["-np", "1", "--cache-ram", "16384"]);
+        assert_eq!(metal_tbq4_batch_args_with_env(&[], &[], false, false), vec!["-b", "512", "-ub", "64"]);
+        assert_eq!(metal_tbq4_batch_args_with_env(&[], &[], false, true), vec!["-b", "512"]);
+        assert_eq!(metal_tbq4_batch_args_with_env(&[], &[], true, false), vec!["-ub", "64"]);
+        assert_eq!(metal_tbq4_batch_args_with_env(&["-b".into(), "256".into()], &["--ubatch-size=32".into()], false, false), Vec::<String>::new());
     }
 
     #[test]
