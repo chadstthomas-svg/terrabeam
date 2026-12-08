@@ -66,6 +66,10 @@ pub struct Px {
     pub kvdisk: Option<Arc<crate::kvdisk::KvDisk>>,
     /// characters per token used by the ledger sliding window when translating token budgets to history bytes
     pub window_cpt: usize,
+    /// BeamStore TDP backend (`--sql-catalog`), when loaded
+    pub beamstore: Option<Arc<beamstore::BeamStore>>,
+    /// post-flight number & entity verifier default (`--sql-verify` or `X-Verify: on`)
+    pub sql_verify: bool,
 }
 
 const STICKY_MAX_SESS: usize = 8;
@@ -223,6 +227,7 @@ impl Px {
             upstream, http: http_client(), eg, tables, format, k, model, served: None, mem, mem_k: 3, history: None, recorder: None,
             library_tool: false, toolset: Default::default(), max_steps: 6, harness: String::new(), cache: Mutex::new((HashMap::new(), VecDeque::new())),
             max_body: 256 << 20, tools: vec![], ledger: None, sticky: Mutex::new(StickyCache::default()), kvdisk: None, window_cpt: WINDOW_CHARS_PER_TOKEN,
+            beamstore: None, sql_verify: false,
         }
     }
 }
@@ -281,7 +286,7 @@ fn who(h: &HeaderMap, body: &Value) -> (String, String) {
 async fn health(State(px): State<Arc<Px>>) -> Json<Value> {
     Json(json!({"status": "ok", "model": px.model, "engram": px.eg.is_some(), "tables": px.tables, "memory": px.mem.mode,
         "harness": px.harness, "library_tool": px.library_tool, "keep_reasoning": px.history.is_some(), "record": px.recorder.is_some(),
-        "ledger": px.ledger.as_ref().map(|l| l.stats())}))
+        "ledger": px.ledger.as_ref().map(|l| l.stats()), "beamstore": px.beamstore.is_some(), "sql_verify": px.sql_verify}))
 }
 
 async fn search(State(px): State<Arc<Px>>, Query(p): Query<HashMap<String, String>>) -> Response {
@@ -366,6 +371,13 @@ pub struct Fin {
     pub t0: Instant,
     /// the conversation's key when its KV cache goes to disk after this request (see [`crate::kvdisk`])
     pub kv_save: Option<String>,
+    pub tdp_on: bool,
+    pub tdp_fmt: beamstore::frame::WireFormat,
+    pub verify_on: bool,
+    pub req_id: String,
+    pub verified_status: String,
+    pub pre_evidence: Option<beamstore::verify::TurnEvidence>,
+    pub prefetch_ms: u64,
 }
 
 impl Fin {
@@ -416,6 +428,23 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
     let th = hdr(&headers, "x-library-tool").unwrap_or("").to_ascii_lowercase();
     let lh = hdr(&headers, "x-ledger").unwrap_or("").to_ascii_lowercase();
     let evh = hdr(&headers, "x-ledger-evidence").unwrap_or("").to_ascii_lowercase();
+    let tdp_mode = hdr(&headers, "x-tdp-mode").unwrap_or("auto").to_ascii_lowercase();
+    let tdp_on = px.beamstore.is_some() && tdp_mode != "off";
+    let tdp_fmt = hdr(&headers, "x-tdp-format")
+        .and_then(beamstore::frame::WireFormat::from_header)
+        .unwrap_or(beamstore::frame::WireFormat::Toon);
+    let prefetch_on = match hdr(&headers, "x-tdp-prefetch").map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("on" | "1" | "true" | "yes") => true,
+        Some("off" | "0" | "false" | "no") => false,
+        _ => matches!(tdp_mode.as_str(), "rag" | "auto"),
+    };
+    let verify_on = match hdr(&headers, "x-verify").map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("on" | "1" | "true" | "yes") => true,
+        Some("off" | "0" | "false" | "no") => false,
+        _ => px.sql_verify,
+    };
+    static REQ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let req_id = format!("req-{}", REQ_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let (user, session) = who(&headers, &v);
     let mut extra = vec![("x-terrabeam-harness", px.harness.clone())];
     let mut sources: Vec<String> = vec![];
@@ -436,6 +465,9 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
     // the question: a short turn, or the tail of a long one (a pasted document + its question); no query sees the document
     let question = last.as_ref().map(|(_, t)| inject::question_of(t).1.to_string());
     let ledger_on = px.ledger.as_ref().is_some_and(|l| matches!(l.cfg.mode, ledger::Mode::Auto | ledger::Mode::Both)) && !is_off(&lflag, &lh);
+    let mut pre_evidence = beamstore::verify::TurnEvidence::default();
+    let mut prefetch_ms = 0u64;
+    let mut prefetch_injected = false;
     if let (Some((i, text)), Some(q)) = (last, question.clone()) {
         // the ledger: excerpts of this conversation that answer the question (indexed once, incrementally)
         let mut conv: Vec<String> = vec![];
@@ -495,7 +527,8 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         srcs.extend(hits.iter().map(|h| inject::Src { table: &h.table, title: &h.passage.title, text: &h.passage.text }));
         let scope = format!("{user}|{session}");
         let snap = px.sticky.lock().unwrap().snapshot(&scope);
-        if snap.is_some() || !srcs.is_empty() {
+        let want_tdp_prefetch = tdp_on && prefetch_on && matches!(tdp_mode.as_str(), "rag" | "auto");
+        if snap.is_some() || !srcs.is_empty() || want_tdp_prefetch {
             let mut pfx = PrefixHasher::new();
             let mut active_sticky = std::collections::HashSet::new();
             if let Some(msgs) = v.get_mut("messages").and_then(|m| m.as_array_mut()) {
@@ -520,6 +553,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
                     }
                 }
             }
+            let mut turn_text: Option<String> = None;
             if !srcs.is_empty() {
                 // the conversation's own excerpts (no library passage, no memory note) get the conversation tail when configured
                 let conv_only = srcs.iter().all(|s| s.table == "conversation");
@@ -527,14 +561,40 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
                     Some(ledger::Tail::Conversation) if conv_only => inject::CONV_TAIL,
                     _ => inject::V1_TAIL,
                 };
-                let new = inject::compose_with(px.format, &text, &srcs, &inject::new_nonce(), tail);
+                turn_text = Some(inject::compose_with(px.format, &text, &srcs, &inject::new_nonce(), tail));
+                sources = hits.iter().map(|h| format!("{}:{}", h.table, h.pid)).collect();
+            }
+            // 0-Turn Speculative Pre-Execution Hook (Typed RAG v2)
+            if want_tdp_prefetch {
+                if let Some(rag_prov) = px.beamstore.as_ref().and_then(|b| b.rag.as_ref()) {
+                    let pt0 = Instant::now();
+                    let auto_only_complete = tdp_mode == "auto";
+                    let got = tokio::task::block_in_place(|| {
+                        beamstore::rag::speculative_prefetch(
+                            rag_prov,
+                            &q,
+                            auto_only_complete,
+                            tdp_fmt,
+                            beamstore::frame::LatencyBudget::default(),
+                            &mut pre_evidence,
+                        )
+                    });
+                    prefetch_ms = pt0.elapsed().as_millis() as u64;
+                    if let Some((tdp_block, cov)) = got {
+                        prefetch_injected = true;
+                        extra.push(("x-tdp-prefetch", format!("{:?};ms={prefetch_ms}", cov).to_ascii_lowercase()));
+                        let base_cur = turn_text.as_deref().unwrap_or(&text);
+                        turn_text = Some(format!("{tdp_block}\n\n{base_cur}"));
+                    }
+                }
+            }
+            if let Some(final_turn) = turn_text {
                 let key = sticky_key(&scope, pfx.fp(), &text);
                 active_sticky.insert(key);
-                px.sticky.lock().unwrap().insert(&scope, key, Arc::new(new.clone()), &active_sticky);
+                px.sticky.lock().unwrap().insert(&scope, key, Arc::new(final_turn.clone()), &active_sticky);
                 if let Some(msgs) = v.get_mut("messages").and_then(|m| m.as_array_mut()) {
-                    inject::replace_text(msgs, i, new);
+                    inject::replace_text(msgs, i, final_turn);
                 }
-                sources = hits.iter().map(|h| format!("{}:{}", h.table, h.pid)).collect();
             }
         }
     }
@@ -557,13 +617,31 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
     if !sources.is_empty() {
         extra.push(("x-engram-sources", sources.join(",")));
     }
-    let tool_loop = !px.tools.is_empty() && !is_off(&tflag, &th);
+    // In `rag`-only mode, never merge the SQL `tdp` tool; in `auto` mode skip tools if 0-turn prefetch already succeeded.
+    let offer_tdp_tool = tdp_on && tdp_mode != "rag" && !(tdp_mode == "auto" && prefetch_injected);
+    let tool_loop = !px.tools.is_empty()
+        && !is_off(&tflag, &th)
+        && (offer_tdp_tool || !px.toolset.tdp || px.toolset.library || px.toolset.memory || px.toolset.conversation || px.toolset.calc);
     if tool_loop {
         let have: Vec<String> = v["tools"].as_array().into_iter().flatten().filter_map(|t| t["function"]["name"].as_str().map(String::from)).collect();
         let mut tools = v["tools"].as_array().cloned().unwrap_or_default();
-        tools.extend(px.tools.iter().filter(|t| !have.iter().any(|h| Some(h.as_str()) == t["function"]["name"].as_str())).cloned());
-        v["tools"] = Value::Array(tools);
+        tools.extend(
+            px.tools
+                .iter()
+                .filter(|t| {
+                    let nm = t["function"]["name"].as_str().unwrap_or("");
+                    if nm == libtools::TDP && !offer_tdp_tool {
+                        return false;
+                    }
+                    !have.iter().any(|h| h == nm)
+                })
+                .cloned(),
+        );
+        if !tools.is_empty() {
+            v["tools"] = Value::Array(tools);
+        }
     }
+    let has_pre_verify = verify_on && !pre_evidence.is_empty();
     // the conversation's cache back from disk when another one holds the slot (the prompt is final here)
     let kv_save = match &px.kvdisk {
         Some(kd) => kd.before(&px.http, &px.upstream, &v).await,
@@ -573,9 +651,12 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         px: px.clone(), user, session, remember: if mem_on { question } else { None }, mem_on, lib_on, prev_user, request,
         sent: if px.recorder.is_some() { v["messages"].as_array().cloned().unwrap_or_default() } else { vec![] },
         tools: v.get("tools").cloned(), sources, hidden: vec![], steps: 1, t0, kv_save,
+        tdp_on, tdp_fmt, verify_on, req_id, verified_status: "none".into(),
+        pre_evidence: if pre_evidence.is_empty() { None } else { Some(pre_evidence) },
+        prefetch_ms,
     };
-    if tool_loop {
-        let stream = v["stream"].as_bool().unwrap_or(false);
+    let stream = v["stream"].as_bool().unwrap_or(false);
+    if tool_loop || (has_pre_verify && !stream) {
         return tool_loop_resp(px, headers, v, fin, stream, extra).await;
     }
     let needs_fin = fin.remember.is_some() || px.history.is_some() || px.recorder.is_some() || fin.kv_save.is_some();
@@ -632,7 +713,23 @@ fn content_len(m: &Value) -> usize {
 
 fn clean(h: &HeaderMap) -> HeaderMap {
     let mut out = h.clone();
-    for k in ["host", "content-length", "x-engram", "x-memory", "x-library-tool", "x-ledger", "x-ledger-window", "x-ledger-evidence", "connection", "transfer-encoding", "accept-encoding"] {
+    for k in [
+        "host",
+        "content-length",
+        "x-engram",
+        "x-memory",
+        "x-library-tool",
+        "x-ledger",
+        "x-ledger-window",
+        "x-ledger-evidence",
+        "x-tdp-mode",
+        "x-tdp-format",
+        "x-tdp-prefetch",
+        "x-verify",
+        "connection",
+        "transfer-encoding",
+        "accept-encoding",
+    ] {
         out.remove(k);
     }
     out
@@ -708,11 +805,37 @@ fn split_calls(calls: &[Value], ts: libtools::ToolSet) -> (Vec<Value>, Vec<Value
 }
 
 /// Run terrabeam's calls; returns the tool messages, sources and a one-line note per call (shown in the reasoning stream).
-async fn run_calls(px: &Px, calls: &[Value], fin: &Fin, ts: libtools::ToolSet, msgs: &[Value]) -> (Vec<Value>, Vec<String>, Vec<String>) {
+async fn run_calls(
+    px: &Px,
+    calls: &[Value],
+    fin: &Fin,
+    ts: libtools::ToolSet,
+    msgs: &[Value],
+    step: usize,
+    evidence: &Mutex<beamstore::verify::TurnEvidence>,
+) -> (Vec<Value>, Vec<String>, Vec<String>) {
     let scope = format!("{}|{}", fin.user, fin.session);
+    let budget = beamstore::frame::LatencyBudget {
+        step,
+        max_steps: px.max_steps.max(1),
+        ..Default::default()
+    };
     let ctx = libtools::Ctx {
-        eg: if fin.lib_on { px.eg.clone() } else { None }, tables: &px.tables, mem: &px.mem, user: &fin.user, session: &fin.session, k: px.k,
-        mem_on: fin.mem_on, ledger: px.ledger.as_deref(), scope: &scope, msgs,
+        eg: if fin.lib_on { px.eg.clone() } else { None },
+        tables: &px.tables,
+        mem: &px.mem,
+        user: &fin.user,
+        session: &fin.session,
+        k: px.k,
+        mem_on: fin.mem_on,
+        ledger: px.ledger.as_deref(),
+        scope: &scope,
+        msgs,
+        beamstore: if fin.tdp_on { px.beamstore.clone() } else { None },
+        tdp_fmt: fin.tdp_fmt,
+        tdp_budget: budget,
+        tdp_req_id: &fin.req_id,
+        turn_evidence: Some(evidence),
     };
     let (mut msgs, mut srcs, mut notes) = (vec![], vec![], vec![]);
     for tc in calls {
@@ -760,8 +883,29 @@ async fn tool_loop_resp(px: Arc<Px>, headers: HeaderMap, mut v: Value, mut fin: 
     if !stream {
         return match run_loop(&px, &headers, &mut v, &mut fin, mem, None).await {
             Ok((body, a, visible)) => {
+                let verified = fin.verified_status.clone();
+                let steps = fin.steps;
+                let tdp_fmt = fin.tdp_fmt.as_str();
+                let prefetch_ms = fin.prefetch_ms;
+                let ms = fin.t0.elapsed().as_millis() as u64;
                 fin.done(&a, &visible);
-                b.header("content-type", "application/json").body(Body::from(body.to_string())).unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+                if px.beamstore.is_some() && fin.tdp_on {
+                    if let Some(bs) = &px.beamstore {
+                        let reward = match verified.as_str() {
+                            "pass" if steps <= 2 => 1.0,
+                            "pass" | "repaired" => 0.5,
+                            _ => -0.5,
+                        };
+                        let mut bd = bs.bandit.lock().unwrap();
+                        bd.record_reward(&px.model, "sql", &format!("fmt:{tdp_fmt}"), reward);
+                        bd.save();
+                    }
+                }
+                b.header("x-terrabeam-verified", verified)
+                    .header("x-tdp-meta", format!("format={tdp_fmt};steps={steps};prefetch_ms={prefetch_ms};ms={ms}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
             }
             Err((code, msg)) => (code, msg).into_response(),
         };
@@ -789,9 +933,18 @@ async fn run_loop(px: &Px, headers: &HeaderMap, v: &mut Value, fin: &mut Fin, me
     let max = px.max_steps.max(1);
     let (mut shown_content, mut shown_reasoning) = (String::new(), String::new());
     let mut base = json!({"object": "chat.completion.chunk"});
+    let evidence = Mutex::new(fin.pre_evidence.take().unwrap_or_default());
+    let mut repaired_once = false;
     for step in 1..=max {
         if step == max {
             final_step(v, mem);
+            if fin.tdp_on {
+                if let Some(msgs) = v.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                    if msgs.last().is_some_and(|m| m["role"] == "tool") {
+                        msgs.push(json!({"role": "user", "content": "Give your final answer now based on the tool results above."}));
+                    }
+                }
+            }
         }
         if px.recorder.is_some() {
             fin.sent = v["messages"].as_array().cloned().unwrap_or_default();
@@ -844,7 +997,7 @@ async fn run_loop(px: &Px, headers: &HeaderMap, v: &mut Value, fin: &mut Fin, me
         }
         let (ours, client) = split_calls(&a.tool_calls, mem);
         if !ours.is_empty() && client.is_empty() && step < max {
-            let (tool_msgs, srcs, notes) = run_calls(px, &ours, fin, mem, v["messages"].as_array().map(|m| m.as_slice()).unwrap_or(&[])).await;
+            let (tool_msgs, srcs, notes) = run_calls(px, &ours, fin, mem, v["messages"].as_array().map(|m| m.as_slice()).unwrap_or(&[]), step, &evidence).await;
             let mut am = a.message();
             am["tool_calls"] = json!(ours);
             let msgs = v["messages"].as_array_mut().ok_or((StatusCode::BAD_REQUEST, "messages missing".to_string()))?;
@@ -861,6 +1014,28 @@ async fn run_loop(px: &Px, headers: &HeaderMap, v: &mut Value, fin: &mut Fin, me
                 let _ = tx.send(sse(&e)).await;
             }
             continue;
+        }
+        // Post-flight number & entity verification against tool evidence (non-streaming allows clean repair turn)
+        if client.is_empty() && fin.verify_on {
+            let vr = evidence.lock().unwrap().verify_draft(&a.content);
+            if !stream && !repaired_once && step < max {
+                if let Some(repair_msg) = beamstore::verify::format_repair_prompt(&vr) {
+                    repaired_once = true;
+                    let am = a.message();
+                    let um = json!({"role": "user", "content": repair_msg});
+                    let msgs = v["messages"].as_array_mut().ok_or((StatusCode::BAD_REQUEST, "messages missing".to_string()))?;
+                    msgs.push(am.clone());
+                    msgs.push(um.clone());
+                    fin.hidden.push(am);
+                    fin.hidden.push(um);
+                    shown_content.clear();
+                    fin.verified_status = "repaired".into();
+                    continue;
+                }
+            }
+            if fin.verified_status != "repaired" {
+                fin.verified_status = vr.header_label().into();
+            }
         }
         // final step: only the client's tool calls are visible (terrabeam's own are dropped when mixed with them)
         let mut fa = a.clone();

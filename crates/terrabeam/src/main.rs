@@ -70,6 +70,15 @@ enum Cmd {
         #[command(subcommand)]
         cmd: EnvCmd,
     },
+    /// Build a schema:2 faceted engram table (bm25 + passages parquet) from a JSONL file
+    IndexV2 {
+        #[arg(long)]
+        jsonl: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 128)]
+        mem_mb: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -156,6 +165,11 @@ async fn main() -> Result<()> {
         Cmd::Serve(a) => serve(a).await,
         Cmd::Env { cmd: EnvCmd::Run(a) } => env::env_run(a).await,
         Cmd::Bench(a) => bench::bench(a).await,
+        Cmd::IndexV2 { jsonl, out, mem_mb } => {
+            let n = engram::bm25::build_v2_table(&jsonl, &out, mem_mb * 1024 * 1024)?;
+            println!("indexed {n} schema:2 records -> {}", out.display());
+            Ok(())
+        }
         Cmd::Engines { args } => {
             if args.first().map(String::as_str) == Some("install") {
                 let e = args.get(1).and_then(|x| engine::Engine::parse(x)).context("terrabeam engines install vllm|sglang [version], or xe-serve [tag]")?;

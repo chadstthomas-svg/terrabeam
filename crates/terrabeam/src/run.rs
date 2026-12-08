@@ -148,6 +148,18 @@ pub struct HarnessArgs {
     /// characters per token used by `--ledger-window` when sizing the history budget [default: 2]
     #[arg(long)]
     pub ledger_window_cpt: Option<usize>,
+    /// BeamStore manifest.toml for the `tdp` semantic SQL/resolve tool
+    #[arg(long)]
+    pub sql_catalog: Option<PathBuf>,
+    /// enable post-flight number & entity verification for TDP responses by default (or via header X-Verify: on)
+    #[arg(long)]
+    pub sql_verify: bool,
+    /// schema:2 faceted engram_v2 root directory (contains tables/<name>/{bm25,passages})
+    #[arg(long)]
+    pub engram_v2: Option<PathBuf>,
+    /// comma-separated table names under --engram-v2/tables (default: all)
+    #[arg(long, value_delimiter = ',')]
+    pub engram_v2_tables: Option<Vec<String>>,
 }
 
 #[derive(clap::Args, Clone, Debug)]
@@ -297,6 +309,27 @@ pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)
         None => (None, vec![]),
     };
     let mut px = proxy::Px::new(upstream, eg, tables, format, k, model, mem);
+    let mut bs: Option<beamstore::BeamStore> = match &h.sql_catalog {
+        Some(p) => Some(beamstore::BeamStore::open(p).map_err(|e| anyhow::anyhow!("open --sql-catalog {}: {e}", p.display()))?),
+        None => None,
+    };
+    let has_sql_cat = bs.is_some();
+    if let Some(v2_dir) = &h.engram_v2 {
+        let v2_tables: Vec<String> = match &h.engram_v2_tables {
+            Some(ts) if !ts.is_empty() => ts.clone(),
+            _ => discover_v2_tables(v2_dir),
+        };
+        if !v2_tables.is_empty() {
+            let refs: Vec<&str> = v2_tables.iter().map(String::as_str).collect();
+            bs = match bs {
+                Some(b) => Some(b.with_engram_v2(v2_dir, &refs, k.max(3)).map_err(|e| anyhow::anyhow!(e))?),
+                None => Some(beamstore::BeamStore::open_rag_only(v2_dir, &refs, k.max(3)).map_err(|e| anyhow::anyhow!(e))?),
+            };
+            eprintln!("terrabeam: engram_v2 ready ({} tables: {})", v2_tables.len(), v2_tables.join(", "));
+        }
+    }
+    let bs = bs.map(Arc::new);
+    let has_bs = bs.is_some();
     let conv = ledger.as_ref().is_some_and(|l| matches!(l.cfg.mode, ledger::Mode::Tool | ledger::Mode::Both));
     let mem_on = px.mem.mode != memory::Mode::Off;
     let ts = match &h.tools {
@@ -305,9 +338,12 @@ pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)
             if t.library && !has_lib {
                 eprintln!("terrabeam: --tools library needs the library (it is off); not offered");
             }
-            libtools::ToolSet { library: t.library && has_lib, memory: t.memory && mem_on, conversation: t.conversation && conv, calc: t.calc }
+            if t.tdp && !has_bs {
+                eprintln!("terrabeam: --tools tdp needs --sql-catalog or --engram-v2; not offered");
+            }
+            libtools::ToolSet { library: t.library && has_lib, memory: t.memory && mem_on, conversation: t.conversation && conv, calc: t.calc, tdp: (t.tdp || has_sql_cat) && has_bs }
         }
-        None => libtools::ToolSet { library: tool && has_lib, memory: tool && has_lib && mem_on, conversation: conv, calc: false },
+        None => libtools::ToolSet { library: tool && has_lib, memory: tool && has_lib && mem_on, conversation: conv, calc: false, tdp: has_sql_cat },
     };
     px.toolset = ts;
     px.library_tool = ts.library;
@@ -315,8 +351,11 @@ pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)
     px.max_body = h.max_body_mb.max(1) << 20;
     let mem_k = h.mem_k.unwrap_or(3);
     px.mem_k = mem_k;
+    let tdp_summary = bs.as_ref().map(|b| b.catalog.compact_prompt_summary());
+    px.beamstore = bs;
+    px.sql_verify = h.sql_verify;
     // terrabeam's tools, decided once: the list is rendered near the start of the prompt and must not change per request
-    px.tools = if ts.is_empty() { vec![] } else { libtools::openai_tools(ts) };
+    px.tools = if ts.is_empty() { vec![] } else { libtools::openai_tools_with_tdp(ts, tdp_summary.as_deref()) };
     px.history = keep.then(History::default);
     px.recorder = match &h.record {
         Some(d) => Some(Recorder::open(d.clone()).with_context(|| format!("--record {}", d.display()))?),
@@ -337,6 +376,23 @@ pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)
         }
     }
     Ok(px)
+}
+
+fn discover_v2_tables(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let tdir = root.join("tables");
+    if let Ok(rd) = std::fs::read_dir(&tdir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() && p.join("bm25/meta.json").exists() {
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    out.push(name.to_string());
+                }
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 /// The session ledger for these options: its own static embedder and cross-encoder (the same pinned models the library uses),

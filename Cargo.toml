@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/engram", "crates/terrabeam"]
+members = ["crates/engram", "crates/beamstore", "crates/terrabeam"]
 
 [workspace.package]
 version = "0.7.4"
