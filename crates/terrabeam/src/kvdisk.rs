@@ -70,7 +70,7 @@ impl KvDisk {
         if cur.as_deref() != Some(key.as_str()) {
             if self.file(&key).is_file() {
                 let t = Instant::now();
-                match slot(http, upstream, "restore", &key).await {
+                match slot(http, upstream, "restore", &format!("{key}.bin")).await {
                     Ok(r) => eprintln!("terrabeam: kv-disk: conversation {key} back from disk ({} tokens, {:.2} GB) in {:.1} s",
                         r["n_restored"].as_u64().unwrap_or(0), r["n_read"].as_u64().unwrap_or(0) as f64 / 1e9, t.elapsed().as_secs_f64()),
                     Err(e) => eprintln!("terrabeam: kv-disk: could not restore {key} ({e}); the prompt is read again"),
@@ -81,27 +81,39 @@ impl KvDisk {
         (chars(v) >= self.min_tokens * CHARS_PER_TOKEN).then_some(key)
     }
 
-    /// After a long request: write the slot to the conversation's file (only while it still holds that conversation), then keep
-    /// the directory under its cap.
+    /// After a long request: publish a complete slot file, then keep the directory under its cap.
+    /// Atomic publication only, not fsync durability; the tracked key still does not serialize concurrent requests.
     pub async fn save(&self, http: &reqwest::Client, upstream: &str, key: &str) {
         let cur = self.current.lock().await;
         if cur.as_deref() != Some(key) {
             return;
         }
         let t = Instant::now();
-        match slot(http, upstream, "save", key).await {
-            Ok(r) => eprintln!("terrabeam: kv-disk: conversation {key} saved ({} tokens, {:.2} GB) in {:.1} s",
-                r["n_saved"].as_u64().unwrap_or(0), r["n_written"].as_u64().unwrap_or(0) as f64 / 1e9, t.elapsed().as_secs_f64()),
+        let saved = async {
+            let mut nonce = [0u8; 16];
+            getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+            let temp = format!("{key}-{}.tmp", hex::encode(nonce));
+            // ponytail: failed temporaries can exceed the cap; reclaim only once the backend is known to be idle.
+            // A timed-out backend may still be writing, so leave them outside restoration and .bin pruning.
+            let r = slot(http, upstream, "save", &temp).await?;
+            // Never unlink the old file to make replacement work (including on Windows).
+            std::fs::rename(self.dir.join(temp), self.file(key)).map_err(|e| e.to_string())?;
+            Ok::<_, String>(r)
+        }.await;
+        match saved {
+            Ok(r) => {
+                eprintln!("terrabeam: kv-disk: conversation {key} saved ({} tokens, {:.2} GB) in {:.1} s",
+                    r["n_saved"].as_u64().unwrap_or(0), r["n_written"].as_u64().unwrap_or(0) as f64 / 1e9, t.elapsed().as_secs_f64());
+                prune(&self.dir, self.max_bytes, Some(&self.file(key)));
+            }
             Err(e) => eprintln!("terrabeam: kv-disk: could not save {key}: {e}"),
         }
-        drop(cur);
-        prune(&self.dir, self.max_bytes, Some(&self.file(key)));
     }
 }
 
-/// POST /slots/0?action=save|restore {"filename": "<key>.bin"}
-async fn slot(http: &reqwest::Client, upstream: &str, action: &str, key: &str) -> Result<Value, String> {
-    let r = http.post(format!("{upstream}/slots/0?action={action}")).json(&json!({"filename": format!("{key}.bin")}))
+/// POST /slots/0?action=save|restore {"filename": "<filename>"}
+async fn slot(http: &reqwest::Client, upstream: &str, action: &str, filename: &str) -> Result<Value, String> {
+    let r = http.post(format!("{upstream}/slots/0?action={action}")).json(&json!({"filename": filename}))
         .timeout(std::time::Duration::from_secs(1800)).send().await.map_err(|e| e.to_string())?;
     let ok = r.status().is_success();
     let v: Value = r.json().await.map_err(|e| e.to_string())?;
@@ -149,6 +161,75 @@ mod tests {
         assert_eq!(conv_key(&a).unwrap().len(), 24);
         assert!(conv_key(&json!({"messages": [{"role": "system", "content": "s"}]})).is_none());
         assert!(dir_for(Path::new("/h"), "CTRL-35B-A3B", "LB-IQ1_S", "tbqg1_0:tbq1_0", 1 << 20).ends_with("CTRL-35B-A3B-LB-IQ1_S-tbqg1_0-tbq1_0-1048576"));
+    }
+
+    #[tokio::test]
+    async fn save_publishes_only_after_backend_success() {
+        use axum::{extract::OriginalUri, http::StatusCode, routing::post, Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).unwrap();
+        let d = std::env::temp_dir().join(format!("tb-kvdisk-save-{}", hex::encode(nonce)));
+        std::fs::create_dir(&d).unwrap();
+        let mut kd = KvDisk::new(d.clone(), 0, 0).unwrap(); // Any pruning on failure would delete the unrelated cache.
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let s2 = seen.clone();
+        let dir = d.clone();
+        let up = Router::new().route("/slots/0", post(move |OriginalUri(uri): OriginalUri, Json(v): Json<Value>| {
+            let seen = s2.clone();
+            let dir = dir.clone();
+            async move {
+                assert_eq!(uri.query(), Some("action=save"));
+                let filename = v["filename"].as_str().unwrap();
+                let fail = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(filename.to_string());
+                    seen.len() == 1
+                };
+                std::fs::write(dir.join(filename), if fail { b"partial".as_slice() } else { b"complete cache".as_slice() }).unwrap();
+                if fail {
+                    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": "incomplete save"}})))
+                } else {
+                    (StatusCode::OK, Json(json!({"n_saved": 42, "n_written": 14})))
+                }
+            }
+        }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = format!("http://{}", l.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(l, up).await.unwrap() });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let key = kd.before(&http, &upstream, &json!({"messages": [{"role": "user", "content": "doc"}]})).await.unwrap();
+        std::fs::write(kd.file(&key), b"old cache").unwrap();
+        std::fs::write(d.join("unrelated.bin"), b"other cache").unwrap();
+        std::fs::write(d.join("note.txt"), b"keep").unwrap();
+        let files = || std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path()).collect::<std::collections::BTreeSet<_>>();
+
+        kd.save(&http, &upstream, &key).await;
+        assert_eq!(std::fs::read(kd.file(&key)).unwrap(), b"old cache");
+        assert_eq!(std::fs::read(d.join("unrelated.bin")).unwrap(), b"other cache");
+        assert_eq!(std::fs::read(d.join("note.txt")).unwrap(), b"keep");
+        let failed = seen.lock().unwrap()[0].clone();
+        assert_eq!(Path::new(&failed).components().count(), 1);
+        assert_eq!(Path::new(&failed).extension().unwrap(), "tmp");
+        assert_eq!(std::fs::read(d.join(&failed)).unwrap(), b"partial");
+        let expected = [kd.file(&key), d.join("unrelated.bin"), d.join("note.txt"), d.join(&failed)].into_iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(files(), expected, "only the quarantined partial file may be added");
+
+        kd.max_bytes = 1024;
+        kd.save(&http, &upstream, &key).await;
+        assert_eq!(std::fs::read(kd.file(&key)).unwrap(), b"complete cache");
+        assert_eq!(std::fs::read(d.join("unrelated.bin")).unwrap(), b"other cache");
+        assert_eq!(std::fs::read(d.join("note.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(d.join(&failed)).unwrap(), b"partial");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_ne!(seen[0], seen[1], "each save needs its own temporary filename");
+        assert_eq!(Path::new(&seen[1]).components().count(), 1);
+        assert_eq!(Path::new(&seen[1]).extension().unwrap(), "tmp");
+        assert_eq!(files(), expected, "the successful temporary must be renamed, not left behind");
+        server.abort();
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
