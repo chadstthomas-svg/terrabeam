@@ -20,6 +20,7 @@ class TestProgress(unittest.IsolatedAsyncioTestCase):
             self.assertIn("No verified total", evidence("e", args))
 
     def test_evidence_row_limit_matches_tool_schema(self):
+        self.assertIn("Submit between 1", evidence("c", {"mode": "track", "rows": []}))
         rows = [claim(str(i), "note", "x", "text", source="s", evidence="")
                 for i in range(MAX_EVIDENCE_ROWS)]
         accepted = evidence("c", {"mode": "track", "rows": rows})
