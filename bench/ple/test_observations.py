@@ -63,9 +63,38 @@ class Tests(unittest.TestCase):
         self.assertEqual([m["content"].split("\n", 1)[1] for m in versions[:-1]],
                          ["A version 1", "B version", "A version 2"])
         headers = [m["content"].split("\n", 1)[0] for m in versions[:-1]]
-        self.assertIn("version ", headers[0])
+        self.assertIn("rev ", headers[0])
         self.assertEqual(headers[1], "[bash | file hints: B.txt]")
-        self.assertIn("version ", headers[2])
+        self.assertIn("rev ", headers[2])
+
+    def test_reread_preserves_whole_result_revision_boundaries(self):
+        args = {"path": "A.txt"}
+        old = list(lo.observation_chunks("read_file", args, "x" * 2_000, "old"))
+        self.assertGreater(len(old), 1)
+        # A later read contains exactly the old first chunk, while the rest of
+        # the previous result is stale. All chunks must retain their revision.
+        new_body = old[0][1]["_tb_archive_body"]
+        new = list(lo.observation_chunks("read_file", args, new_body, "new"))
+        self.assertEqual(len(new), 1)
+        combined = lo.wire_messages([], "task", [*old, *new])[:-1]
+        self.assertEqual(len(combined), len(old) + len(new))
+        headers = [item["content"].split("\n", 1)[0] for item in combined]
+        self.assertTrue(all("rev " in header for header in headers))
+        self.assertTrue(all(f"part {index + 1}/{len(old)}" in headers[index]
+                            for index in range(len(old))))
+        self.assertTrue(headers[-1].endswith("rev " + new[0][1]["_tb_revision_key"][:6] + "]"))
+
+        # If the shorter reread is still represented by the native tail, only
+        # that exact revision may be suppressed; old trailing chunks survive.
+        native = [
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "tool_calls": [{"id": "new", "function": {"name": "read_file", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "new", "content": new_body},
+        ]
+        retained = lo.wire_messages(native, "task", [*old, *new])
+        archived = [item for item in retained if item.get("role") == "user" and "file hints:" in item["content"]]
+        self.assertEqual(len(archived), len(old))
+        self.assertTrue(all("rev " in item["content"].split("\n", 1)[0] for item in archived))
 
     def test_simple_single_chunk_reads_keep_clean_pre_revision_wire(self):
         observations = []

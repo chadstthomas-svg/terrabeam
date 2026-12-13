@@ -61,7 +61,8 @@ def observation_chunks(tool_name, args, result, call_id):
     label = ", ".join(files)[:95] or "unknown"
     source_spec = json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
     source_key = hashlib.sha256(f"{tool_name}\0{source_spec}".encode()).hexdigest()[:20]
-    header_template = f"[{tool_name[:32]} | file hints: {label} | source: {source_key}:00000000:0000000000000000]\n"
+    revision_key = hashlib.sha256(result.encode()).hexdigest()[:12]
+    header_template = f"[{tool_name[:32]} | file hints: {label} | rev: {revision_key}:00000000:0000000000000000]\n"
     # Stay inside ledger::WHOLE (600 bytes), repeating provenance on each unit.
     limit = 600 - len(header_template.encode())
     buf = None
@@ -80,7 +81,7 @@ def observation_chunks(tool_name, args, result, call_id):
         chunks.append(buf)
     for ordinal, content in enumerate(chunks):
         content_key = hashlib.sha256(content.encode()).hexdigest()[:16]
-        source_position = f"{source_key}:{ordinal:08d}:{content_key}"
+        source_position = f"{source_key}:{revision_key}:{ordinal:08d}:{content_key}"
         header = f"[{tool_name[:32]} | file hints: {label}]\n"
         yield call_id, {
             "role": "user",
@@ -91,6 +92,7 @@ def observation_chunks(tool_name, args, result, call_id):
             "_tb_file_hints": label,
             "_tb_archive_body": content,
             "_tb_content_key": content_key,
+            "_tb_revision_key": revision_key,
             "_tb_archive_ordinal": ordinal,
             "_tb_archive_count": len(chunks),
         }
@@ -213,28 +215,31 @@ def wire_messages(messages, instruction, observations: Iterable):
             latest[key] = (index, message)
     archived = [message for _, message in sorted(latest.values(), key=lambda item: item[0])]
     display_sources = {}
-    position_versions = {}
-    for message in archived:
+    source_revisions = {}
+    # Keep revision labels even when the newest revision is represented in the
+    # native tail and suppressed from the archive. Otherwise stale shared
+    # chunks and trailing parts look like current file contents.
+    for _, message in observations:
         source = message.get("_tb_source_key")
-        ordinal = message.get("_tb_archive_ordinal")
         display = (message.get("_tb_tool_name"), message.get("_tb_file_hints"))
         if source is not None:
             display_sources.setdefault(display, set()).add(source)
-            position_versions.setdefault((source, ordinal), set()).add(message.get("_tb_content_key"))
+            source_revisions.setdefault(source, set()).add(message.get("_tb_revision_key"))
     for message in archived:
         if "_tb_archive_body" in message:
             source = message["_tb_source_key"]
             ordinal = message["_tb_archive_ordinal"]
             count = message["_tb_archive_count"]
             content_key = message["_tb_content_key"]
+            revision = message["_tb_revision_key"]
             display = (message["_tb_tool_name"], message["_tb_file_hints"])
             labels = []
             if count > 1:
                 labels.append(f"part {ordinal + 1}/{count}")
             if len(display_sources.get(display, ())) > 1:
                 labels.append(f"source {source[:6]}")
-            if len(position_versions.get((source, ordinal), ())) > 1:
-                labels.append(f"version {content_key[:6]}")
+            if len(source_revisions.get(source, ())) > 1:
+                labels.append(f"rev {revision[:6]}")
             suffix = " | " + ", ".join(labels) if labels else ""
             message["content"] = (
                 f"[{message['_tb_tool_name']} | file hints: {message['_tb_file_hints']}{suffix}]\n"
@@ -246,6 +251,7 @@ def wire_messages(messages, instruction, observations: Iterable):
         message.pop("_tb_file_hints", None)
         message.pop("_tb_archive_body", None)
         message.pop("_tb_content_key", None)
+        message.pop("_tb_revision_key", None)
         message.pop("_tb_archive_ordinal", None)
         message.pop("_tb_archive_count", None)
     return [*system, *archived, {"role": "user", "content": query}, *tail]
