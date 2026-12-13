@@ -12,10 +12,14 @@ retrieval queries. Clients omitting the field keep ordinary conversation semanti
 Use only for synthetic observation archives with the original instruction last and
 a zero ledger window. A complete marked archive passes through intact when the full
 request fits a conservative 8K context estimate, the output cap is at most 4K tokens,
-and at least 1K tokens remain for safety. The estimate serializes the wrapped final
-request, including client tool schemas. Pass-through is declined when memory, library,
-TDP, sticky evidence, or proxy tool schemas could add more context. Other opted-in
-complete archives bypass the general minimum-text threshold and use focused retrieval.
+and at least 1K tokens remain for safety. Pass-through requires an explicit finite
+generation cap. The estimate serializes the wrapped final request, including client
+tool schemas, and rejects multimodal message content. Pass-through is declined when
+memory, library, TDP, sticky evidence, or proxy tool schemas could add more context.
+Other opted-in requests bypass the general minimum-text threshold and use focused
+retrieval. Native recent tool rounds are bounded to 4K serialized bytes; clipped
+results stay available in the untrusted archive. Older complete rounds are dropped
+before that budget is exceeded.
 Mixed or larger histories use focused retrieval. The heuristic reads recent quoted grep or rg patterns and
 instruction clauses. It can miss searches inside programs. File hints may refer to
 generated drafts or multiple files. They do not establish authority. Check the

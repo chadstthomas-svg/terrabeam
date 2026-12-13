@@ -1,4 +1,5 @@
 """Opt-in PLE adapter. Never run commands from an archive."""
+import copy
 import json
 import re
 from collections.abc import Iterable
@@ -7,6 +8,8 @@ FILE = re.compile(r"[\w.-]+\.(?:pdf|xlsx?|csv|txt|docx?|pptx|json|dxf|md)\b", re
 SEARCH = re.compile(r"""\b(?:grep|rg)\s+(?:-[\w-]+\s+)*(['"])([^\n]{2,400}?)\1""")
 OUTPUT = re.compile(r"\b(?:memo|report|table|letter|reply|spreadsheet|workbook|deliver|prepare|provide|calculate|give me|write|save)\b", re.I)
 RULE = re.compile(r"\b(?:must|only|unless|except|if|use|price|round|require|verify|compare|check)\b", re.I)
+MAX_NATIVE_TAIL_BYTES = 4_096
+MAX_NATIVE_TOOL_RESULT_BYTES = 600
 
 
 def focus(instruction, commands):
@@ -57,20 +60,18 @@ def observation_chunks(tool_name, args, result, call_id):
     header = f"[{tool_name[:32]} | file hints: {label}]\n"
     # Stay inside ledger::WHOLE (600 bytes), repeating provenance on each unit.
     limit = 600 - len(header.encode())
-    buf = ""
+    buf = None
     for raw in result.splitlines():
-        row = re.sub(r"[ \t]{3,}", "  ", raw.strip())
-        if not row:
-            continue
-        if buf and len((buf + "\n" + row).encode()) > limit:
+        row = raw
+        if buf is not None and len((buf + "\n" + row).encode()) > limit:
             yield call_id, {"role": "user", "content": header + buf}
-            buf = ""
+            buf = None
         while len(row[:limit + 1].encode()) > limit:
             end = len(row[:limit].encode()[:limit].decode(errors="ignore"))
             yield call_id, {"role": "user", "content": header + row[:end]}
             row = row[end:]
-        buf = (buf + "\n" + row).strip()
-    if buf:
+        buf = row if buf is None else buf + "\n" + row
+    if buf is not None:
         yield call_id, {"role": "user", "content": header + buf}
 
 
@@ -93,15 +94,60 @@ def last_agent_rounds(messages, turns=3):
     return result
 
 
+def _round_groups(tail):
+    groups = []
+    current = []
+    for msg in tail:
+        if msg["role"] == "assistant":
+            if current:
+                groups.append(current)
+            current = [msg]
+        elif current:
+            current.append(msg)
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _json_bytes(messages):
+    return len(json.dumps(messages, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def bounded_agent_rounds(messages, turns=3):
+    """Keep recent complete rounds inside a fixed budget; archive full clipped results separately."""
+    groups = _round_groups(copy.deepcopy(last_agent_rounds(messages, turns)))
+    overflow_ids = set()
+    for group in groups:
+        for msg in group:
+            if msg["role"] != "tool" or not isinstance(msg.get("content"), str):
+                continue
+            content = msg["content"]
+            encoded = content.encode()
+            if len(encoded) > MAX_NATIVE_TOOL_RESULT_BYTES:
+                marker = f"\n[output clipped; full output is in the untrusted archive ({len(encoded)} bytes)]"
+                keep = max(0, MAX_NATIVE_TOOL_RESULT_BYTES - len(marker.encode()))
+                msg["content"] = encoded[:keep].decode("utf-8", errors="ignore") + marker
+                overflow_ids.add(msg.get("tool_call_id"))
+    while groups and _json_bytes([msg for group in groups for msg in group]) > MAX_NATIVE_TAIL_BYTES:
+        dropped = groups.pop(0)
+        overflow_ids.update(msg.get("tool_call_id") for msg in dropped if msg["role"] == "tool")
+    return [msg for group in groups for msg in group], overflow_ids
+
+
 def wire_messages(messages, instruction, observations: Iterable):
     observations = list(observations)
-    tail = last_agent_rounds(messages)
-    recent_ids = {m.get("tool_call_id") for m in tail if m["role"] == "tool"}
+    tail, overflow_ids = bounded_agent_rounds(messages)
+    recent_ids = {m.get("tool_call_id") for m in tail
+                  if m["role"] == "tool" and m.get("tool_call_id") not in overflow_ids}
     system = [messages[0]] if messages and messages[0]["role"] == "system" else []
     latest_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), instruction)
     query = instruction
     if latest_user != instruction:
         query += "\n\nCurrent step:\n" + latest_user
     recent = {m["content"] for cid, m in observations if cid in recent_ids}
-    archived = list({m["content"]: m for _, m in observations if m["content"] not in recent}.values())
+    latest = {}
+    for index, (_, message) in enumerate(observations):
+        if message["content"] not in recent:
+            latest[message["content"]] = (index, message)
+    archived = [message for _, message in sorted(latest.values(), key=lambda item: item[0])]
     return [*system, *archived, {"role": "user", "content": query}, *tail]
