@@ -326,11 +326,11 @@ def wire_messages(messages, instruction, observations: Iterable):
     for call_id in observed_ids:
         expected = expected_by_id.get(call_id)
         complete = {identity for identity in complete_archive_identities if identity[0] == call_id}
-        if call_id_counts.get(call_id, 0) <= 1:
-            if complete:
-                archived_call_ids.add(call_id)
-        elif expected:
+        if expected:
             if expected.issubset(complete_archive_identities):
+                archived_call_ids.add(call_id)
+        elif call_id_counts.get(call_id, 0) <= 1:
+            if complete:
                 archived_call_ids.add(call_id)
         elif complete:
             archived_call_ids.add(call_id)
@@ -340,7 +340,6 @@ def wire_messages(messages, instruction, observations: Iterable):
     tail, overflow_ids = bounded_agent_rounds(messages, archived_call_ids=archived_call_ids)
     tail = _retain_incomplete_archived_calls(tail, archived_call_ids & historical_call_ids)
     recent_identities = set()
-    recent_ids = set()
     recent_pending = {}
     for message in tail:
         if message["role"] == "assistant":
@@ -357,7 +356,6 @@ def wire_messages(messages, instruction, observations: Iterable):
                 _, revision = _identity(tool_name, args, message.get("content", ""))
                 if call_id not in overflow_ids:
                     recent_identities.add((call_id, source, revision))
-                    recent_ids.add(call_id)
     system = [messages[0]] if messages and messages[0]["role"] == "system" else []
     latest_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), instruction)
     query = instruction
@@ -366,10 +364,7 @@ def wire_messages(messages, instruction, observations: Iterable):
     recent_keys = {
         m.get("_tb_archive_key")
         for cid, m in observations
-        if (
-            (cid, m.get("_tb_source_key"), m.get("_tb_revision_key")) in recent_identities
-            if call_id_counts.get(cid, 0) > 1 else cid in recent_ids
-        )
+        if (cid, m.get("_tb_source_key"), m.get("_tb_revision_key")) in recent_identities
         and m.get("_tb_archive_key") is not None
     }
     latest = {}

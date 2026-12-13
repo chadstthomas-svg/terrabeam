@@ -86,6 +86,28 @@ class Tests(unittest.TestCase):
         self.assertIn("Estimate from B: USD 22", result[4]["content"])
         self.assertEqual(result[4]["tool_call_id"], "reused")
 
+    def test_old_complete_revision_cannot_authorize_clipping_current_partial_revision(self):
+        old_body = "A historical revision."
+        current_body = "current diagnostic " * 100
+        current_call = {"id": "reused", "function": {
+            "name": "read_file", "arguments": {"path": "/docs/B.txt"}
+        }}
+        messages = [
+            {"role": "user", "content": "Current assignment."},
+            {"role": "assistant", "tool_calls": [current_call]},
+            {"role": "tool", "tool_call_id": "reused", "content": current_body},
+        ]
+        old = list(lo.observation_chunks("read_file", {"path": "/docs/A.txt"}, old_body, "reused"))
+        current = list(lo.observation_chunks("read_file", {"path": "/docs/B.txt"}, current_body, "reused"))
+        self.assertGreater(len(current), 1)
+        result = lo.wire_messages(messages, "Current assignment.", [*old, current[0]])
+        native = next(message for message in result if message.get("tool_call_id") == "reused")
+        self.assertEqual(native["content"], current_body)
+        old_archive = next(message for message in result if "A historical revision." in message.get("content", ""))
+        self.assertIn("A.txt", old_archive["content"])
+        self.assertFalse(any("current diagnostic" in message.get("content", "") for message in result
+                             if message.get("role") == "user" and "file hints:" in message.get("content", "")))
+
     def test_archive_order_uses_last_occurrence(self):
         a = {"role": "user", "content": "A latest", "_tb_archive_key": "A:0"}
         b = {"role": "user", "content": "B latest", "_tb_archive_key": "B:0"}
@@ -132,7 +154,7 @@ class Tests(unittest.TestCase):
         # Archived history and its current native tool linkage both remain.
         native = [
             {"role": "user", "content": "task"},
-            {"role": "assistant", "tool_calls": [{"id": "new", "function": {"name": "read_file", "arguments": "{}"}}]},
+            {"role": "assistant", "tool_calls": [{"id": "new", "function": {"name": "read_file", "arguments": args}}]},
             {"role": "tool", "tool_call_id": "new", "content": new_body},
         ]
         retained = lo.wire_messages(native, "task", [*old, *new])
@@ -170,7 +192,7 @@ class Tests(unittest.TestCase):
         full = "".join(chr(0x4E00 + index) for index in range(5_000))
         messages = [
             {"role": "user", "content": "Summarize the file."},
-            {"role": "assistant", "tool_calls": [{"id": "large", "function": {"name": "read_file", "arguments": "{}"}}]},
+            {"role": "assistant", "tool_calls": [{"id": "large", "function": {"name": "read_file", "arguments": {"path": "A.txt"}}}]},
             {"role": "tool", "tool_call_id": "large", "content": full},
         ]
         observations = list(lo.observation_chunks("read_file", {"path": "A.txt"}, full, "large"))
@@ -187,7 +209,7 @@ class Tests(unittest.TestCase):
         failure = "exit code 2\n" + "trace frame\n" * 800 + "ROOT CAUSE: missing rate table"
         messages = [
             {"role": "user", "content": "Find the root cause."},
-            {"role": "assistant", "tool_calls": [{"id": "failed", "function": {"name": "bash", "arguments": "{}"}}]},
+            {"role": "assistant", "tool_calls": [{"id": "failed", "function": {"name": "bash", "arguments": {"command": "grep rate A.txt"}}}]},
             {"role": "tool", "tool_call_id": "failed", "content": failure},
         ]
         unarchived, overflow = lo.bounded_agent_rounds(messages)
@@ -252,9 +274,9 @@ class Tests(unittest.TestCase):
         new_output = "new complete evidence " * 100
         messages = [
             {"role": "user", "content": "Original task."},
-            {"role": "assistant", "tool_calls": [{"id": "old", "function": {"name": "read_file", "arguments": "{}"}}]},
+            {"role": "assistant", "tool_calls": [{"id": "old", "function": {"name": "read_file", "arguments": {"path": "old.txt"}}}]},
             {"role": "tool", "tool_call_id": "old", "content": old_output},
-            {"role": "assistant", "tool_calls": [{"id": "new", "function": {"name": "read_file", "arguments": "{}"}}]},
+            {"role": "assistant", "tool_calls": [{"id": "new", "function": {"name": "read_file", "arguments": {"path": "new.txt"}}}]},
             {"role": "tool", "tool_call_id": "new", "content": new_output},
             {"role": "user", "content": "Follow-up question."},
         ]
@@ -312,11 +334,12 @@ class Tests(unittest.TestCase):
         messages = [{"role": "user", "content": "question"}]
         observations = []
         for index, size in (("old", 4000), ("middle", 4000), ("new", 100)):
+            command = f"cat {index}.txt {'a' * size}"
             messages.extend([
-                {"role": "assistant", "tool_calls": [{"id": index, "function": {"name": "bash", "arguments": "a" * size}}]},
+                {"role": "assistant", "tool_calls": [{"id": index, "function": {"name": "bash", "arguments": {"command": command}}}]},
                 {"role": "tool", "tool_call_id": index, "content": f"output-{index}"},
             ])
-            observations.extend(lo.observation_chunks("bash", {"command": f"cat {index}.txt"}, f"exit code 0\noutput-{index}", index))
+            observations.extend(lo.observation_chunks("bash", {"command": command}, f"exit code 0\noutput-{index}", index))
         result = lo.wire_messages(messages, "question", observations)
         retained = [m["tool_call_id"] for m in result if m.get("role") == "tool"]
         self.assertEqual(retained, ["new"])
@@ -330,8 +353,9 @@ class Tests(unittest.TestCase):
         messages = [{"role": "user", "content": "question"}]
         for index, value in enumerate((oldest, "middle", "newer", "newest")):
             call_id = f"call-{index}"
+            path = "old.txt" if index == 0 else f"{index}.txt"
             messages.extend([
-                {"role": "assistant", "tool_calls": [{"id": call_id, "function": {"name": "read_file", "arguments": "{}"}}]},
+                {"role": "assistant", "tool_calls": [{"id": call_id, "function": {"name": "read_file", "arguments": {"path": path}}}]},
                 {"role": "tool", "tool_call_id": call_id, "content": value},
             ])
         first = list(lo.observation_chunks("read_file", {"path": "old.txt"}, oldest, "call-0"))
@@ -347,10 +371,10 @@ class Tests(unittest.TestCase):
         large_command = "cat <<'EOF'\n" + "line\n" * 1_000 + "EOF"
         messages = [
             {"role": "user", "content": "Use the generated file."},
-            {"role": "assistant", "tool_calls": [{"id": "empty", "function": {"name": "bash", "arguments": large_command}}]},
+            {"role": "assistant", "tool_calls": [{"id": "empty", "function": {"name": "bash", "arguments": {"command": large_command}}}]},
             {"role": "tool", "tool_call_id": "empty", "content": ""},
         ]
-        observations = list(lo.observation_chunks("bash", {"command": "cat <<'EOF'"}, "exit code 0\n(no output)", "empty"))
+        observations = list(lo.observation_chunks("bash", {"command": large_command}, "exit code 0\n(no output)", "empty"))
         result = lo.wire_messages(messages, "Use the generated file.", observations)
         self.assertFalse(any(m.get("tool_call_id") == "empty" for m in result))
         self.assertTrue(any("(no output)" in m.get("content", "") for m in result))

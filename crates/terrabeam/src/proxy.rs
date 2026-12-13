@@ -890,6 +890,8 @@ pub struct Fin {
     pub lib_on: bool,
     /// Scoped ledger focus for tool observation retrieval, if explicitly opted in.
     pub tool_focus: Option<Vec<String>>,
+    /// Full pre-window messages, captured only for focused `Both`-mode tool recall.
+    pub tool_ledger_msgs: Option<Vec<Value>>,
     /// the last user turn as the client sent it (the answer is stored in history under it)
     pub prev_user: String,
     /// the request as the client sent it (Null unless recording)
@@ -1234,6 +1236,16 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         },
         None => px.ledger.as_ref().and_then(|l| l.cfg.window),
     };
+    let tool_ledger_msgs = if tool_focus.is_some()
+        && ledger_on
+        && px.toolset.conversation
+        && !is_off(&tflag, &th)
+        && px.ledger.as_ref().is_some_and(|l| l.cfg.mode == ledger::Mode::Both)
+    {
+        v["messages"].as_array().cloned()
+    } else {
+        None
+    };
     if !tool_passthrough {
         if let (Some(wt), Some(msgs)) =
             (window, v.get_mut("messages").and_then(|m| m.as_array_mut()))
@@ -1280,7 +1292,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         None => None,
     };
     let fin = Fin {
-        px: px.clone(), user, session, remember: if mem_on { question } else { None }, mem_on, lib_on, tool_focus, prev_user, request,
+        px: px.clone(), user, session, remember: if mem_on { question } else { None }, mem_on, lib_on, tool_focus, tool_ledger_msgs, prev_user, request,
         sent: if px.recorder.is_some() { v["messages"].as_array().cloned().unwrap_or_default() } else { vec![] },
         tools: v.get("tools").cloned(), sources, hidden: vec![], steps: 1, t0, kv_save,
         tdp_on, tdp_fmt, verify_on, req_id, verified_status: "none".into(),
@@ -1462,6 +1474,7 @@ async fn run_calls(
         mem_on: fin.mem_on,
         ledger: px.ledger.as_deref(),
         tool_focus: fin.tool_focus.as_deref(),
+        ledger_msgs: fin.tool_ledger_msgs.as_deref(),
         scope: &scope,
         msgs,
         beamstore: if fin.tdp_on { px.beamstore.clone() } else { None },
@@ -2504,6 +2517,75 @@ mod tests {
         assert_eq!(seen[0]["tools"][0]["function"]["name"], "recall_conversation");
         let n0 = seen[0]["messages"].as_array().unwrap().len();
         assert_eq!(seen[0]["messages"].as_array().unwrap()[..], seen[1]["messages"].as_array().unwrap()[..n0], "step 2 extends step 1");
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn focused_both_mode_tool_recall_uses_archive_before_zero_window_trim() {
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let capture = seen.clone();
+        let up = Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: Bytes| {
+                let capture = capture.clone();
+                async move {
+                    let request: Value = serde_json::from_slice(&body).unwrap();
+                    let n = {
+                        let mut seen = capture.lock().unwrap();
+                        seen.push(request.clone());
+                        seen.len()
+                    };
+                    let message = if n == 1 {
+                        json!({"role":"assistant","tool_calls":[{"id":"recall","type":"function",
+                            "function":{"name":"recall_conversation","arguments":"{\"query\":\"engineer's estimate\"}"}}]})
+                    } else {
+                        let tool = request["messages"].as_array().unwrap().iter().rev()
+                            .find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap();
+                        json!({"role":"assistant","content":if tool.contains("USD 12,400") { "Found USD 12,400." } else { "No estimate found." }})
+                    };
+                    Json(json!({"choices":[{"index":0,"message":message,"finish_reason":if n == 1 { "tool_calls" } else { "stop" }}]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, up).await.ok() });
+        let home = std::env::temp_dir().join(format!("tb-both-focused-recall-{}", std::process::id()));
+        let mem = Arc::new(memory::Memory::open(&home, memory::Mode::Off));
+        let mut px = Px::new(format!("http://{upstream}"), None, vec![], inject::Format::Tablinum, 3, "m".into(), mem);
+        px.ledger = Some(Arc::new(ledger::Ledger::new(
+            ledger::Cfg { mode: ledger::Mode::Both, min_chars: usize::MAX, ..Default::default() },
+            None,
+            None,
+        )));
+        px.toolset = libtools::ToolSet { conversation: true, ..Default::default() };
+        px.tools = libtools::openai_tools(px.toolset);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(Arc::new(px))).await.ok() });
+
+        let request = json!({
+            "ledger_tool_focus":["engineer's estimate"],
+            "messages":[
+                {"role":"system","content":"Prepare a careful answer."},
+                {"role":"user","content":"[read_file | file hints: estimate.txt]\nEngineer's estimate: USD 12,400"},
+                {"role":"user","content":"What is the engineer's estimate?"}
+            ]
+        });
+        let response = reqwest::Client::new()
+            .post(format!("http://{proxy}/v1/chat/completions"))
+            .header("x-ledger-window", "0")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        let result: Value = response.json().await.unwrap();
+        assert_eq!(result["choices"][0]["message"]["content"], "Found USD 12,400.", "{result}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0]["messages"].as_array().unwrap().len() < request["messages"].as_array().unwrap().len());
+        assert!(seen[1]["messages"].as_array().unwrap().iter().any(|m|
+            m["role"] == "tool" && m["content"].as_str().unwrap().contains("USD 12,400")));
         std::fs::remove_dir_all(home).ok();
     }
 

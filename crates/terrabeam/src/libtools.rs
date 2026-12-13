@@ -170,6 +170,8 @@ pub struct Ctx<'a> {
     pub ledger: Option<&'a ledger::Ledger>,
     pub scope: &'a str,
     pub msgs: &'a [Value],
+    /// Full pre-window conversation used only for focused archive recall in `Both` mode.
+    pub ledger_msgs: Option<&'a [Value]>,
     /// When present, recall only this request's focused tool observation archive.
     pub tool_focus: Option<&'a [String]>,
     /// BeamStore TDP backend (optional)
@@ -220,7 +222,7 @@ pub async fn exec(name: &str, args: &Value, c: &Ctx<'_>) -> (String, bool, Vec<S
             let Some(lg) = c.ledger else { return ("the conversation ledger is off".into(), true, vec![]) };
             let k = args["k"].as_u64().map(|k| k.clamp(1, 12) as usize).unwrap_or(lg.cfg.k);
             let r = tokio::task::block_in_place(|| {
-                let (t, n) = ledger::conversation_borrowed(c.msgs);
+                let (t, n) = ledger::conversation_borrowed(c.ledger_msgs.unwrap_or(c.msgs));
                 lg.recall_scoped(c.scope, &t, n, &q, k, lg.cfg.evidence && c.tool_focus.is_none(), c.tool_focus)
             });
             let p = if c.tool_focus.is_some() {
@@ -416,6 +418,7 @@ mod tests {
             ledger: Some(&ledger),
             scope: "test|session",
             msgs: &messages,
+            ledger_msgs: None,
             tool_focus: Some(&focus),
             beamstore: None,
             tdp_fmt: beamstore::frame::WireFormat::default(),
