@@ -433,7 +433,7 @@ def wire_messages(messages, instruction, observations: Iterable):
         if position is None and not has_source_revision and call_id_counts.get(call_id, 0) == 1:
             position = call_positions.get(call_id)
         if position is not None:
-            sort_key = (position[0], position[1], 1, ordinal, serial)
+            sort_key = (position[0], position[1], 1, index, ordinal, serial)
         else:
             anchor_index = bisect_left(anchor_indexes, index)
             previous = observation_anchors[anchor_index - 1] if anchor_index else None
@@ -441,13 +441,13 @@ def wire_messages(messages, instruction, observations: Iterable):
             if following is not None:
                 # Place missing older observations immediately before their next
                 # surviving native round; never move them to the newest edge.
-                sort_key = (following[1][0], following[1][1] - 1, 1, ordinal, serial)
+                sort_key = (following[1][0], following[1][1] - 1, 1, index, ordinal, serial)
             elif previous is not None:
-                sort_key = (previous[1][0], previous[1][1] + 1, 1, ordinal, serial)
+                sort_key = (previous[1][0], previous[1][1] + 1, 1, index, ordinal, serial)
             else:
                 # With no surviving identity anchor, preserve archive chronology
                 # at the beginning of retained history rather than implying recency.
-                sort_key = (-1, 0, 1, index, serial)
+                sort_key = (-1, 0, 1, index, ordinal, serial)
         item = (sort_key, [message])
         prior_items.append(item)
     native_round = []

@@ -270,6 +270,47 @@ class Tests(unittest.TestCase):
         self.assertEqual(retained_tools, ["A", call_id, "C"])
         self.assertLess(native_index, query_index)
 
+    def test_unanchored_multipart_revisions_keep_observation_chronology(self):
+        old_a = list(lo.observation_chunks("read_file", {"path": "A.txt"}, "revision A " * 120, "missing-A"))
+        old_b = list(lo.observation_chunks("read_file", {"path": "B.txt"}, "revision B " * 120, "missing-B"))
+        current = list(lo.observation_chunks("read_file", {"path": "C.txt"}, "current neighbor " * 500, "anchor-C"))
+        self.assertGreater(len(old_a), 1)
+        self.assertGreater(len(old_b), 1)
+        self.assertGreater(len(current), 1)
+        messages = [
+            {"role": "assistant", "tool_calls": [
+                {"id": "anchor-C", "function": {"name": "read_file", "arguments": {"path": "C.txt"}}},
+                {"id": "parallel-D", "function": {"name": "read_file", "arguments": {"path": "D.txt"}}},
+            ]},
+            {"role": "tool", "tool_call_id": "anchor-C", "content": "current neighbor " * 500},
+            {"role": "tool", "tool_call_id": "parallel-D", "content": "parallel neighbor"},
+            {"role": "user", "content": "Follow-up."},
+        ]
+        observations = [*old_a, *old_b, current[0]]
+        result = lo.wire_messages(messages, "Original assignment.", observations)
+        archive_headers = [
+            message["content"].split("\n", 1)[0]
+            for message in result
+            if message.get("role") == "user" and " | file hints: " in message.get("content", "")
+        ]
+        a_headers = [header for header in archive_headers if "file hints: A.txt" in header]
+        b_headers = [header for header in archive_headers if "file hints: B.txt" in header]
+        self.assertEqual(len(a_headers), len(old_a))
+        self.assertEqual(len(b_headers), len(old_b))
+        expected = [
+            *a_headers,
+            *b_headers,
+        ]
+        self.assertEqual(archive_headers, expected)
+        self.assertTrue(all(f"part {i + 1}/{len(a_headers)}" in header
+                            for i, header in enumerate(a_headers)))
+        self.assertTrue(all(f"part {i + 1}/{len(b_headers)}" in header
+                            for i, header in enumerate(b_headers)))
+        native = next(message for message in result if message.get("role") == "assistant")
+        self.assertEqual([call["id"] for call in native["tool_calls"]], ["anchor-C", "parallel-D"])
+        self.assertEqual([message["tool_call_id"] for message in result if message.get("role") == "tool"],
+                         ["anchor-C", "parallel-D"])
+
     def test_partial_earlier_round_survives_user_followup_without_stale_prose(self):
         earlier = "important older evidence " * 30
         current = "current result"
