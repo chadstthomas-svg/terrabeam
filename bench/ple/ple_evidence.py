@@ -44,6 +44,7 @@ def tool_schema(mode):
                     "mode": {"type": "string", "enum": [mode]},
                     "rows": {
                         "type": "array",
+                        "minItems": 1,
                         "maxItems": MAX_EVIDENCE_ROWS,
                         "items": {
                             "type": "object",
@@ -111,6 +112,8 @@ def ple_evidence_reconcile(payload):
         return {"ok": False, "error": "mode must be track or validate_pricing"}
     if not isinstance(rows, list):
         return {"ok": False, "error": "rows must be an array"}
+    if not rows:
+        return {"ok": False, "error": "rows must contain at least 1 item"}
     if len(rows) > MAX_EVIDENCE_ROWS:
         return {"ok": False, "error": f"rows must contain at most {MAX_EVIDENCE_ROWS} items"}
 

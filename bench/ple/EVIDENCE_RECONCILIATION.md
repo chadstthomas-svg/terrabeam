@@ -52,7 +52,7 @@ already a line total and cannot be combined with quantity or unit price. An
 exception flags and excludes the line from any total, which is then marked
 incomplete. An optional `booked_amount` on an exception row carries an already
 booked USD value without adding it to a new total. Missing price inputs and
-incompatible combinations are explicit errors. Inputs are limited to 100 rows;
+incompatible combinations are explicit errors. Inputs require 1 to 100 rows;
 malformed rows reject the whole payload, and values are never coerced. Arithmetic
 precision is sized to retain every digit in the largest accepted product and total.
 

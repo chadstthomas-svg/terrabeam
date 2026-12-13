@@ -31,6 +31,9 @@ class EvidenceTests(unittest.TestCase):
             schema["function"]["parameters"]["properties"]["rows"]["maxItems"],
             MAX_EVIDENCE_ROWS,
         )
+        self.assertEqual(
+            schema["function"]["parameters"]["properties"]["rows"]["minItems"], 1
+        )
         with self.assertRaises(ValueError):
             tool_schema("answer_question")
 
@@ -215,6 +218,9 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn("decimal string", result["rejected"][0]["error"])
 
     def test_row_limit_matches_schema(self):
+        empty = ple_evidence_reconcile({"mode": "validate_pricing", "rows": []})
+        self.assertFalse(empty["ok"])
+        self.assertIn("at least 1", empty["error"])
         rows = [claim(f"x-{i}", "note", "ok", "text") for i in range(MAX_EVIDENCE_ROWS)]
         accepted = ple_evidence_reconcile({"mode": "track", "rows": rows})
         rejected = ple_evidence_reconcile({"mode": "track", "rows": rows + [claim("overflow", "note", "x", "text")]})
