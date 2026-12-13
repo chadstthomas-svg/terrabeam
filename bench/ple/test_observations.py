@@ -165,12 +165,45 @@ class Tests(unittest.TestCase):
         native = next(m for m in result if m.get("tool_call_id") == "partial")
         self.assertEqual(native["content"], full)
 
+    def test_partial_earlier_round_survives_user_followup_without_stale_prose(self):
+        earlier = "important older evidence " * 30
+        current = "current result"
+        messages = [
+            {"role": "user", "content": "Old instruction: do not use this stale request."},
+            {"role": "assistant", "content": "stale assistant prose", "tool_calls": [
+                {"id": "earlier", "function": {"name": "read_file", "arguments": "{\"path\":\"old.txt\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "earlier", "content": earlier},
+            {"role": "user", "content": "Current instruction: report the new result."},
+            {"role": "assistant", "content": "current assistant prose", "tool_calls": [
+                {"id": "current", "function": {"name": "read_file", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "current", "content": current},
+        ]
+        old_archive = list(lo.observation_chunks("read_file", {"path": "old.txt"}, earlier, "earlier"))
+        self.assertGreater(len(old_archive), 1)
+        current_archive = list(lo.observation_chunks("read_file", {"path": "current.txt"}, current, "current"))
+        result = lo.wire_messages(messages, "Report the current result.", [old_archive[0], *current_archive])
+        self.assertEqual([m.get("tool_call_id") for m in result if m["role"] == "tool"],
+                         ["earlier", "current"])
+        self.assertEqual(next(m["content"] for m in result if m.get("tool_call_id") == "earlier"), earlier)
+        self.assertNotIn("Old instruction:", str(result))
+        self.assertNotIn("stale assistant prose", str(result))
+        self.assertNotIn("current assistant prose", str(result))
+        query = next(m["content"] for m in result if m["role"] == "user" and "Current step:" in m["content"])
+        self.assertIn("Current instruction: report the new result.", query)
+        old_index = next(i for i, m in enumerate(result) if m.get("tool_call_id") == "earlier")
+        query_index = next(i for i, m in enumerate(result) if m["role"] == "user" and m["content"] == query)
+        current_index = next(i for i, m in enumerate(result) if m.get("tool_call_id") == "current")
+        self.assertLess(old_index, query_index)
+        self.assertLess(query_index, current_index)
+
     def test_drops_complete_older_native_rounds_over_budget(self):
         messages = [{"role": "user", "content": "question"}]
         observations = []
         for index, size in (("old", 4000), ("middle", 4000), ("new", 100)):
             messages.extend([
-                {"role": "assistant", "content": "a" * size, "tool_calls": [{"id": index, "function": {"name": "bash", "arguments": "{}"}}]},
+                {"role": "assistant", "tool_calls": [{"id": index, "function": {"name": "bash", "arguments": "a" * size}}]},
                 {"role": "tool", "tool_call_id": index, "content": f"output-{index}"},
             ])
             observations.extend(lo.observation_chunks("bash", {"command": f"cat {index}.txt"}, f"exit code 0\noutput-{index}", index))

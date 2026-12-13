@@ -118,18 +118,28 @@ def last_agent_rounds(messages, turns=3):
     return result
 
 
-def _round_groups(tail):
+def _all_tool_rounds(messages):
+    """Collect tool rounds across user turns without replaying prior prose."""
     groups = []
-    current = []
-    for msg in tail:
-        if msg["role"] == "assistant":
-            if current:
-                groups.append(current)
-            current = [msg]
-        elif current:
-            current.append(msg)
-    if current:
-        groups.append(current)
+    calls = {}
+    for message in messages:
+        if message["role"] == "assistant":
+            tool_calls = message.get("tool_calls") or []
+            if not tool_calls:
+                continue
+            # Keep the protocol linkage, but omit assistant text/reasoning from
+            # previous turns. Only the latest user request belongs in the new
+            # prompt; prior instructions must not be replayed as current ones.
+            assistant = {"role": "assistant", "tool_calls": copy.deepcopy(tool_calls)}
+            group = [assistant]
+            groups.append(group)
+            for tool_call in tool_calls:
+                if tool_call.get("id") is not None:
+                    calls[tool_call["id"]] = group
+        elif message["role"] == "tool":
+            group = calls.get(message.get("tool_call_id"))
+            if group is not None:
+                group.append(copy.deepcopy(message))
     return groups
 
 
@@ -139,7 +149,7 @@ def _json_bytes(messages):
 
 def bounded_agent_rounds(messages, turns=3, archived_call_ids=None):
     """Keep recent complete rounds inside a fixed budget; archive full clipped results separately."""
-    groups = _round_groups(copy.deepcopy(last_agent_rounds(messages, None)))
+    groups = _all_tool_rounds(messages)
     archived_call_ids = archived_call_ids or set()
     overflow_ids = set()
     for group in groups:
@@ -200,6 +210,24 @@ def wire_messages(messages, instruction, observations: Iterable):
     tail, overflow_ids = bounded_agent_rounds(messages, archived_call_ids=archived_call_ids)
     recent_ids = {m.get("tool_call_id") for m in tail
                   if m["role"] == "tool" and m.get("tool_call_id") not in overflow_ids}
+    latest_user_index = max((i for i, msg in enumerate(messages) if msg["role"] == "user"), default=-1)
+    earlier_call_ids = {
+        call.get("id")
+        for message in (messages[:latest_user_index] if latest_user_index >= 0 else [])
+        if message["role"] == "assistant"
+        for call in message.get("tool_calls") or []
+        if call.get("id") is not None
+    }
+    earlier_tail, current_tail = [], []
+    active_earlier = False
+    for message in tail:
+        if message["role"] == "assistant":
+            active_earlier = any(call.get("id") in earlier_call_ids
+                                 for call in message.get("tool_calls") or [])
+        elif message["role"] == "tool":
+            active_earlier = message.get("tool_call_id") in earlier_call_ids
+        destination = earlier_tail if active_earlier else current_tail
+        destination.append(message)
     system = [messages[0]] if messages and messages[0]["role"] == "system" else []
     latest_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), instruction)
     query = instruction
@@ -254,4 +282,4 @@ def wire_messages(messages, instruction, observations: Iterable):
         message.pop("_tb_revision_key", None)
         message.pop("_tb_archive_ordinal", None)
         message.pop("_tb_archive_count", None)
-    return [*system, *archived, {"role": "user", "content": query}, *tail]
+    return [*system, *archived, *earlier_tail, {"role": "user", "content": query}, *current_tail]
