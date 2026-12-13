@@ -58,6 +58,36 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(first["selected"][0]["source"], "a-source")
 
+    def test_same_source_quote_tie_is_independent_of_input_order(self):
+        first_quote = claim("x", "note", "same", "text", "same-source", evidence="alpha excerpt")
+        second_quote = claim("x", "note", "same", "text", "same-source", evidence="zeta excerpt")
+        forward = ple_evidence_reconcile({"mode": "track", "rows": [first_quote, second_quote]})
+        reverse = ple_evidence_reconcile({"mode": "track", "rows": [second_quote, first_quote]})
+        self.assertEqual(forward, reverse)
+        self.assertEqual(forward["selected"][0]["evidence"], "alpha excerpt")
+
+    def test_source_local_revision_numbers_do_not_resolve_cross_source_ties(self):
+        result = ple_evidence_reconcile({"mode": "track", "rows": [
+            claim("x", "note", "red", "text", "A", revision=1),
+            claim("x", "note", "blue", "text", "B", revision=99),
+        ]})
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(result["conflicts"]), 1)
+
+    def test_booked_amount_is_part_of_claim_identity_and_line_consistency(self):
+        conflict = ple_evidence_reconcile({"mode": "validate_pricing", "rows": [
+            claim("x", "fixed_amount", "99", "USD", "A", exception=True, booked_amount="80"),
+            claim("x", "fixed_amount", "99", "USD", "B", exception=True, booked_amount="81"),
+        ]})
+        self.assertFalse(conflict["ok"])
+        self.assertEqual(len(conflict["conflicts"]), 1)
+        inconsistent = ple_evidence_reconcile({"mode": "validate_pricing", "rows": [
+            claim("x", "quantity", "2", "ea", exception=True, booked_amount="80"),
+            claim("x", "fixed_amount", "99", "USD", exception=True, booked_amount="81"),
+        ]})
+        self.assertFalse(inconsistent["ok"])
+        self.assertIn("conflicting booked_amount", inconsistent["pricing_errors"][0]["error"])
+
     def test_decimal_pricing_and_fixed_amount(self):
         rows = [
             claim("item-1", "quantity", "3", "ea"),
@@ -117,6 +147,24 @@ class EvidenceTests(unittest.TestCase):
         ]})
         self.assertFalse(too_precise["ok"])
         self.assertIn("precision", too_precise["rejected"][0]["error"])
+
+    def test_wide_decimal_multiplication_has_no_context_roundoff(self):
+        operand = "9" * 50
+        result = ple_evidence_reconcile({"mode": "validate_pricing", "rows": [
+            claim("wide", "quantity", operand, "ea"),
+            claim("wide", "unit_price", operand, "USD/ea"),
+        ]})
+        expected = str((10 ** 50 - 1) ** 2)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["calculations"][0]["amount"], expected)
+        self.assertEqual(result["calculations"][1]["amount"], expected)
+
+    def test_rejects_invalid_python_types_without_coercion(self):
+        self.assertFalse(ple_evidence_reconcile({"mode": [], "rows": []})["ok"])
+        row = claim("x", "fixed_amount", "1", "USD", exception=True, booked_amount=1)
+        result = ple_evidence_reconcile({"mode": "validate_pricing", "rows": [row]})
+        self.assertFalse(result["ok"])
+        self.assertIn("decimal string", result["rejected"][0]["error"])
 
 
 if __name__ == "__main__":

@@ -4,11 +4,11 @@ This module treats source text as untrusted data. It never executes or follows
 instructions contained in evidence. ``track`` only reconciles claims; the
 ``validate_pricing`` mode performs the narrowly specified Decimal arithmetic.
 """
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 import re
 
 
-_FIELDS = {"quantity", "unit_price", "fixed_amount", "booked_amount", "note"}
+_FIELDS = {"quantity", "unit_price", "fixed_amount", "note"}
 _DECIMAL = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
 _UNIT = re.compile(r"[A-Za-z][A-Za-z0-9._-]{0,31}\Z")
 _ROW_REQUIRED = {
@@ -18,6 +18,8 @@ _ROW_REQUIRED = {
 _ROW_ALLOWED = _ROW_REQUIRED | {"booked_amount"}
 _MAX_DECIMAL_LENGTH = 80
 _MAX_DECIMAL_SCALE = 30
+_MAX_ROWS = 1000
+_CALC_PRECISION = 2 * _MAX_DECIMAL_LENGTH + len(str(_MAX_ROWS)) + 4
 
 
 def tool_schema(mode):
@@ -89,6 +91,8 @@ def ple_evidence_reconcile(payload):
         return {"ok": False, "error": "mode must be track or validate_pricing"}
     if not isinstance(rows, list):
         return {"ok": False, "error": "rows must be an array"}
+    if len(rows) > _MAX_ROWS:
+        return {"ok": False, "error": f"rows must contain at most {_MAX_ROWS} items"}
 
     accepted, rejected = [], []
     for index, row in enumerate(rows):
@@ -117,7 +121,9 @@ def ple_evidence_reconcile(payload):
             superseded.extend(_public(row) for row in candidates if row not in tied)
             superseded.extend(_public(row) for row in older_revisions)
             continue
-        winner = min(tied, key=lambda row: row["source"])
+        # Source id and excerpt provide a stable tie-break independent of
+        # input order when equal claims are corroborating.
+        winner = min(tied, key=lambda row: (row["source"], row["evidence"]))
         selected.append(_public(winner))
         superseded.extend(_public(row) for row in candidates if row is not winner)
         superseded.extend(_public(row) for row in older_revisions)
@@ -161,7 +167,7 @@ def _validate_row(row, mode):
             return "quantity unit must be a simple exact unit token"
         if field == "unit_price" and not re.fullmatch(r"USD/[A-Za-z][A-Za-z0-9._-]{0,31}", row["unit"]):
             return "unit_price unit must be USD/<unit>"
-        if field in {"fixed_amount", "booked_amount"} and row["unit"] != "USD":
+        if field == "fixed_amount" and row["unit"] != "USD":
             return f"{field} requires unit USD"
         error = _validate_decimal(row["value"])
         if error:
@@ -169,6 +175,8 @@ def _validate_row(row, mode):
     if "booked_amount" in row:
         if mode != "validate_pricing" or not row["exception"]:
             return "booked_amount is allowed only on validate_pricing exception rows"
+        if not isinstance(row["booked_amount"], str):
+            return "booked_amount must be a decimal string"
         error = _validate_decimal(row["booked_amount"])
         if error:
             return f"booked_amount {error}"
@@ -190,11 +198,14 @@ def _current_revisions(rows):
 
 
 def _rank(row):
-    return (not row["fallback"], row["precedence"], row["revision"], row["fixed"])
+    # Revision numbers are source-local; only precedence compares sources.
+    return (not row["fallback"], row["precedence"], row["fixed"])
 
 
 def _signature(row):
-    return tuple(row[key] for key in ("value", "unit", "fixed", "exception", "fallback"))
+    return tuple(row.get(key) for key in (
+        "value", "unit", "fixed", "exception", "fallback", "booked_amount",
+    ))
 
 
 def _public(row):
@@ -225,33 +236,41 @@ def _calculate(selected):
     calculations, errors = [], []
     total = Decimal(0)
     complete = True
-    for row_id, fields in sorted(by_item.items()):
-        evidence = [fields[key] for key in sorted(fields)]
-        if any(row["exception"] for row in evidence):
-            booked = next((row.get("booked_amount") for row in evidence if row.get("booked_amount") is not None), None)
-            calculations.append({"row_id": row_id, "status": "exception", "amount": None, "unit": "USD",
-                                 "booked_amount": booked})
-            continue
-        if "fixed_amount" in fields:
-            if "quantity" in fields or "unit_price" in fields:
-                errors.append({"row_id": row_id, "error": "fixed_amount cannot be combined with quantity or unit_price"})
+    # Every product can contain at most 160 significant digits, and summing
+    # 1000 non-negative products adds at most four. Avoid Decimal's default
+    # 28-digit context silently rounding otherwise valid inputs.
+    with localcontext() as context:
+        context.prec = _CALC_PRECISION
+        for row_id, fields in sorted(by_item.items()):
+            evidence = [fields[key] for key in sorted(fields)]
+            if any(row["exception"] for row in evidence):
+                booked_values = {row["booked_amount"] for row in evidence if row.get("booked_amount") is not None}
+                if len(booked_values) > 1:
+                    errors.append({"row_id": row_id, "error": "conflicting booked_amount evidence"})
+                booked = next(iter(booked_values)) if len(booked_values) == 1 else None
+                calculations.append({"row_id": row_id, "status": "exception", "amount": None, "unit": "USD",
+                                     "booked_amount": booked})
+                continue
+            if "fixed_amount" in fields:
+                if "quantity" in fields or "unit_price" in fields:
+                    errors.append({"row_id": row_id, "error": "fixed_amount cannot be combined with quantity or unit_price"})
+                    complete = False
+                    continue
+                amount = Decimal(fields["fixed_amount"]["value"])
+                calculations.append({"row_id": row_id, "status": "fixed", "amount": _decimal_text(amount), "unit": "USD"})
+            elif "quantity" in fields and "unit_price" in fields:
+                quantity_unit = fields["quantity"]["unit"]
+                if fields["unit_price"]["unit"] != f"USD/{quantity_unit}":
+                    errors.append({"row_id": row_id, "error": "unit_price denominator must exactly match quantity unit"})
+                    complete = False
+                    continue
+                amount = Decimal(fields["quantity"]["value"]) * Decimal(fields["unit_price"]["value"])
+                calculations.append({"row_id": row_id, "status": "calculated", "amount": _decimal_text(amount), "unit": "USD"})
+            else:
+                errors.append({"row_id": row_id, "error": "requires quantity and unit_price, or one fixed_amount"})
                 complete = False
                 continue
-            amount = Decimal(fields["fixed_amount"]["value"])
-            calculations.append({"row_id": row_id, "status": "fixed", "amount": _decimal_text(amount), "unit": "USD"})
-        elif "quantity" in fields and "unit_price" in fields:
-            quantity_unit = fields["quantity"]["unit"]
-            if fields["unit_price"]["unit"] != f"USD/{quantity_unit}":
-                errors.append({"row_id": row_id, "error": "unit_price denominator must exactly match quantity unit"})
-                complete = False
-                continue
-            amount = Decimal(fields["quantity"]["value"]) * Decimal(fields["unit_price"]["value"])
-            calculations.append({"row_id": row_id, "status": "calculated", "amount": _decimal_text(amount), "unit": "USD"})
-        else:
-            errors.append({"row_id": row_id, "error": "requires quantity and unit_price, or one fixed_amount"})
-            complete = False
-            continue
-        total += amount
+            total += amount
     if complete and not any(item["status"] == "exception" for item in calculations):
         calculations.append({"row_id": "__total__", "status": "total", "amount": _decimal_text(total), "unit": "USD"})
     elif any(item["status"] == "exception" for item in calculations):
