@@ -3,7 +3,7 @@
 Use a separate checkout or deployment of the patched proxy. From this directory run
 `python prepare.py /path/to/original-harness /path/to/new-directory` to create
 the two replacement files. Install them alongside the original harness's dependencies
-in an isolated run. The adapter targets the December 2026 MB3 chat-completions harness.
+in an isolated run. The adapter targets the December 2026 MB3 chat-completions harness for Moon-Beam PLE (`mb3-ple`).
 Run `python -B -m unittest` here.
 
 The proxy consumes the optional JSON field `ledger_tool_focus`. An empty array selects

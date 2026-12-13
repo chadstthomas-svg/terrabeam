@@ -13,6 +13,45 @@ MAX_NATIVE_TAIL_BYTES = 4_096
 MAX_NATIVE_TOOL_RESULT_BYTES = 600
 
 
+def _tool_args(call):
+    args = call.get("function", {}).get("arguments", {})
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = {}
+    return args if isinstance(args, dict) else {}
+
+
+def _source_key(tool_name, args):
+    spec = json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    return hashlib.sha256(f"{tool_name}\0{spec}".encode()).hexdigest()[:20]
+
+
+def _normalized_output(tool_name, result):
+    result = str(result)
+    if tool_name == "bash":
+        status, separator, body = result.partition("\n")
+        # Only the harness's explicit status line is metadata. Raw stdout can
+        # legitimately begin with arbitrary comma separated or prose content.
+        if separator and re.fullmatch(r"exit code -?\d+", status):
+            result = body if status == "exit code 0" else f"Command status: {status}\n{body}"
+    if result.strip() in {"", "(no output)"}:
+        result = "(no output)"
+    return result
+
+
+def _identity(tool_name, args, result):
+    body = _normalized_output(tool_name, result)
+    return _source_key(tool_name, args), hashlib.sha256(body.encode()).hexdigest()[:12]
+
+
+def _call_identity(call):
+    tool_name = call.get("function", {}).get("name", "tool")
+    args = _tool_args(call)
+    return tool_name, args, _source_key(tool_name, args)
+
+
 def focus(instruction, commands):
     """Route multi-clause deliverables. Never add the routing queries to the prompt."""
     clauses = [c.strip() for c in re.split(r'(?<=[.!?])\s+|[;\n]', instruction) if c.strip()]
@@ -48,19 +87,10 @@ def routing(messages, instruction):
 
 
 def observation_chunks(tool_name, args, result, call_id):
-    result = str(result)
-    if tool_name == "bash":
-        status, separator, body = result.partition("\n")
-        # Only the harness's explicit status line is metadata. Raw stdout can
-        # legitimately begin with arbitrary comma separated or prose content.
-        if separator and re.fullmatch(r"exit code -?\d+", status):
-            result = body if status == "exit code 0" else f"Command status: {status}\n{body}"
-    if result.strip() in {"", "(no output)"}:
-        result = "(no output)"
+    result = _normalized_output(tool_name, result)
     files = list(dict.fromkeys(FILE.findall(str(args.get("path") or args.get("command", "")))))[:3]
     label = ", ".join(files)[:95] or "unknown"
-    source_spec = json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
-    source_key = hashlib.sha256(f"{tool_name}\0{source_spec}".encode()).hexdigest()[:20]
+    source_key = _source_key(tool_name, args)
     revision_key = hashlib.sha256(result.encode()).hexdigest()[:12]
     header_template = (
         f"[{tool_name[:32]} | file hints: {label} | part 999999999999/999999999999, "
@@ -144,7 +174,7 @@ def _all_tool_rounds(messages):
     """Collect tool rounds across user turns without replaying prior prose."""
     groups = []
     calls = {}
-    for message in messages:
+    for message_index, message in enumerate(messages):
         if message["role"] == "assistant":
             tool_calls = message.get("tool_calls") or []
             if not tool_calls:
@@ -153,20 +183,28 @@ def _all_tool_rounds(messages):
             # previous turns. Only the latest user request belongs in the new
             # prompt; prior instructions must not be replayed as current ones.
             assistant = {"role": "assistant", "tool_calls": copy.deepcopy(tool_calls)}
+            assistant["_tb_round_position"] = message_index
+            assistant["_tb_call_positions"] = [[message_index, i] for i in range(len(tool_calls))]
             group = [assistant]
             groups.append(group)
             for tool_call in tool_calls:
                 if tool_call.get("id") is not None:
-                    calls[tool_call["id"]] = group
+                    calls.setdefault(tool_call["id"], []).append(group)
         elif message["role"] == "tool":
-            group = calls.get(message.get("tool_call_id"))
-            if group is not None:
+            pending = calls.get(message.get("tool_call_id"))
+            if pending:
+                group = pending.pop(0)
                 group.append(copy.deepcopy(message))
     return groups
 
 
 def _json_bytes(messages):
-    return len(json.dumps(messages, ensure_ascii=False, separators=(",", ":")).encode())
+    visible = [
+        {key: value for key, value in message.items() if not key.startswith("_tb_")}
+        if isinstance(message, dict) else message
+        for message in messages
+    ]
+    return len(json.dumps(visible, ensure_ascii=False, separators=(",", ":")).encode())
 
 
 def bounded_agent_rounds(messages, turns=3, archived_call_ids=None):
@@ -223,6 +261,12 @@ def _retain_incomplete_archived_calls(tail, archived_call_ids):
             incomplete = [call for call in calls if call.get("id") not in archived_call_ids]
             if incomplete:
                 copied = copy.deepcopy(message)
+                positions = message.get("_tb_call_positions") or []
+                copied["_tb_call_positions"] = [
+                    positions[index] if index < len(positions) else [message.get("_tb_round_position", -1), index]
+                    for index, call in enumerate(calls)
+                    if call.get("id") not in archived_call_ids
+                ]
                 copied["tool_calls"] = incomplete
                 retained.append(copied)
                 live_call_ids.update(call.get("id") for call in incomplete if call.get("id") is not None)
@@ -239,35 +283,95 @@ def wire_messages(messages, instruction, observations: Iterable):
         ordinal = message.get("_tb_archive_ordinal")
         if not isinstance(expected, int) or not isinstance(ordinal, int):
             continue
-        entry = archive_parts.setdefault(call_id, [expected, set()])
+        identity = (call_id, message.get("_tb_source_key"), message.get("_tb_revision_key"))
+        entry = archive_parts.setdefault(identity, [expected, set()])
         if entry[0] != expected:
             entry[0] = -1
         entry[1].add(ordinal)
-    archived_call_ids = {
-        call_id for call_id, (expected, ordinals) in archive_parts.items()
+    complete_archive_identities = {
+        identity for identity, (expected, ordinals) in archive_parts.items()
         if expected > 0 and ordinals == set(range(expected))
     }
     latest_user_index = max((i for i, msg in enumerate(messages) if msg["role"] == "user"), default=-1)
     call_positions = {}
+    identity_positions = {}
+    pending = {}
     historical_call_ids = set()
+    call_id_counts = {}
+    expected_by_id = {}
     for message_index, message in enumerate(messages):
         if message["role"] == "assistant":
             for call_index, call in enumerate(message.get("tool_calls") or []):
-                if call.get("id") is not None:
-                    call_positions[call["id"]] = (message_index, call_index)
-                    if message_index < latest_user_index:
-                        historical_call_ids.add(call["id"])
+                call_id = call.get("id")
+                if call_id is None:
+                    continue
+                tool_name, args, source = _call_identity(call)
+                position = (message_index, call_index)
+                call_positions[call_id] = position
+                call_id_counts[call_id] = call_id_counts.get(call_id, 0) + 1
+                if message_index < latest_user_index:
+                    historical_call_ids.add(call_id)
+                pending.setdefault(call_id, []).append((tool_name, args, source, position))
+        elif message["role"] == "tool":
+            call_id = message.get("tool_call_id")
+            queue = pending.get(call_id)
+            if queue:
+                tool_name, args, source, position = queue.pop(0)
+                _, revision = _identity(tool_name, args, message.get("content", ""))
+                identity = (call_id, source, revision)
+                expected_by_id.setdefault(call_id, set()).add(identity)
+                identity_positions[identity] = position
+    archived_call_ids = set()
+    observed_ids = {identity[0] for identity in archive_parts}
+    for call_id in observed_ids:
+        expected = expected_by_id.get(call_id)
+        complete = {identity for identity in complete_archive_identities if identity[0] == call_id}
+        if call_id_counts.get(call_id, 0) <= 1:
+            if complete:
+                archived_call_ids.add(call_id)
+        elif expected:
+            if expected.issubset(complete_archive_identities):
+                archived_call_ids.add(call_id)
+        elif complete:
+            archived_call_ids.add(call_id)
+    # ID-level clipping and windowing cannot distinguish multiple occurrences.
+    # Keep those native rounds unless all downstream bookkeeping becomes occurrence-aware.
+    archived_call_ids.difference_update(call_id for call_id, count in call_id_counts.items() if count > 1)
     tail, overflow_ids = bounded_agent_rounds(messages, archived_call_ids=archived_call_ids)
     tail = _retain_incomplete_archived_calls(tail, archived_call_ids & historical_call_ids)
-    recent_ids = {m.get("tool_call_id") for m in tail
-                  if m["role"] == "tool" and m.get("tool_call_id") not in overflow_ids}
+    recent_identities = set()
+    recent_ids = set()
+    recent_pending = {}
+    for message in tail:
+        if message["role"] == "assistant":
+            for call in message.get("tool_calls") or []:
+                call_id = call.get("id")
+                if call_id is not None:
+                    tool_name, args, source = _call_identity(call)
+                    recent_pending.setdefault(call_id, []).append((tool_name, args, source))
+        elif message["role"] == "tool":
+            call_id = message.get("tool_call_id")
+            queue = recent_pending.get(call_id)
+            if queue:
+                tool_name, args, source = queue.pop(0)
+                _, revision = _identity(tool_name, args, message.get("content", ""))
+                if call_id not in overflow_ids:
+                    recent_identities.add((call_id, source, revision))
+                    recent_ids.add(call_id)
     system = [messages[0]] if messages and messages[0]["role"] == "system" else []
     latest_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), instruction)
     query = instruction
     if latest_user != instruction:
         query += "\n\nCurrent step:\n" + latest_user
-    recent_keys = {m.get("_tb_archive_key") for cid, m in observations
-                   if cid in recent_ids and m.get("_tb_archive_key") is not None}
+    recent_keys = {
+        m.get("_tb_archive_key")
+        for cid, m in observations
+        if (
+            (cid, m.get("_tb_source_key"), m.get("_tb_revision_key")) in recent_identities
+            if call_id_counts.get(cid, 0) > 1 else cid in recent_ids
+        )
+        and m.get("_tb_archive_key") is not None
+    }
     latest = {}
     for index, (call_id, message) in enumerate(observations):
         archive_key = message.get("_tb_archive_key")
@@ -321,7 +425,8 @@ def wire_messages(messages, instruction, observations: Iterable):
     current_items = []
     fallback = len(messages)
     for serial, (index, call_id, message, ordinal) in enumerate(archived_entries):
-        position = call_positions.get(call_id, (fallback + index, 0))
+        identity = (call_id, message.get("_tb_source_key"), message.get("_tb_revision_key"))
+        position = identity_positions.get(identity, call_positions.get(call_id, (fallback + index, 0)))
         item = ((position[0], position[1], 1, ordinal, serial), [message])
         prior_items.append(item)
     native_round = []
@@ -333,8 +438,11 @@ def wire_messages(messages, instruction, observations: Iterable):
             return
         assistant = native_round[0]
         ids = [call.get("id") for call in assistant.get("tool_calls") or []]
-        positions = [call_positions[cid] for cid in ids if cid in call_positions]
-        position = min(positions) if positions else (fallback + round_serial, 0)
+        position = assistant.get("_tb_round_position")
+        if not isinstance(position, int):
+            positions = [call_positions[cid] for cid in ids if cid in call_positions]
+            position = min(positions)[0] if positions else fallback + round_serial
+        position = (position, 0)
         item = ((position[0], position[1], 0, round_serial, 0), native_round)
         (prior_items if position[0] < latest_user_index else current_items).append(item)
         native_round = []
@@ -350,4 +458,9 @@ def wire_messages(messages, instruction, observations: Iterable):
 
     prior = [message for _, group in sorted(prior_items, key=lambda item: item[0]) for message in group]
     current = [message for _, group in sorted(current_items, key=lambda item: item[0]) for message in group]
-    return [*system, *prior, {"role": "user", "content": query}, *current]
+    result = [*system, *prior, {"role": "user", "content": query}, *current]
+    for message in result:
+        if isinstance(message, dict):
+            for key in [key for key in message if key.startswith("_tb_")]:
+                message.pop(key, None)
+    return result

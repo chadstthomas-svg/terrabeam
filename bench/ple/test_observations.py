@@ -61,6 +61,31 @@ class Tests(unittest.TestCase):
         user_index = prompt.index({"role": "user", "content": "task"})
         self.assertTrue(all("file hints:" not in message.get("content", "") for message in prompt[user_index + 1:]))
 
+    def test_reused_call_ids_keep_each_tool_round_and_source_position_distinct(self):
+        a_call = {"id": "reused", "function": {"name": "read_file", "arguments": {"path": "/docs/A.txt"}}}
+        b_call = {"id": "reused", "function": {"name": "read_file", "arguments": {"path": "/docs/B.txt"}}}
+        a_result = "Estimate from A: USD 11"
+        b_result = "Estimate from B: USD 22"
+        messages = [
+            {"role": "user", "content": "Original assignment."},
+            {"role": "assistant", "tool_calls": [a_call]},
+            {"role": "tool", "tool_call_id": "reused", "content": a_result},
+            {"role": "user", "content": "Follow-up."},
+            {"role": "assistant", "tool_calls": [b_call]},
+            {"role": "tool", "tool_call_id": "reused", "content": b_result},
+        ]
+        observations = [
+            *lo.observation_chunks("read_file", {"path": "/docs/A.txt"}, a_result, "reused"),
+            *lo.observation_chunks("read_file", {"path": "/docs/B.txt"}, b_result, "reused"),
+        ]
+        result = lo.wire_messages(messages, "Original assignment.", observations)
+        self.assertEqual([m["role"] for m in result], ["assistant", "tool", "user", "assistant", "tool"])
+        self.assertIn("Estimate from A: USD 11", result[1]["content"])
+        self.assertIn("Current step:\nFollow-up.", result[2]["content"])
+        self.assertEqual(result[3]["tool_calls"][0]["id"], "reused")
+        self.assertIn("Estimate from B: USD 22", result[4]["content"])
+        self.assertEqual(result[4]["tool_call_id"], "reused")
+
     def test_archive_order_uses_last_occurrence(self):
         a = {"role": "user", "content": "A latest", "_tb_archive_key": "A:0"}
         b = {"role": "user", "content": "B latest", "_tb_archive_key": "B:0"}

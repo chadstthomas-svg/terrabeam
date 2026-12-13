@@ -136,6 +136,11 @@ fn normalize_tool_output(name: &str, result: &Value) -> String {
 }
 
 fn enriched_question(text: &str) -> Option<&str> {
+    if text.starts_with("<tdp ") {
+        let end = text.rfind("</tdp>")? + "</tdp>".len();
+        let base = text[end..].strip_prefix("\n\n")?;
+        return enriched_question(base).or_else(|| Some(inject::question_of(base).1.trim()));
+    }
     let start = inject::block_start(text).or_else(|| {
         (text.starts_with(inject::V1_HEAD)
             || text.starts_with("Sources retrieved from Rig's knowledge tables for the message below."))
@@ -271,13 +276,17 @@ fn archive_prior_tool_results(messages: &mut Vec<Value>) -> usize {
         return 0;
     };
     let prior = &messages[..last_user];
-    let mut metadata = HashMap::<String, (String, String, String, String)>::new();
-    let mut results = HashMap::<String, Value>::new();
-    let mut result_positions = HashMap::<String, usize>::new();
+    type CallKey = (usize, usize);
+    let mut metadata = HashMap::<CallKey, (String, String, String, String)>::new();
+    let mut pending = HashMap::<String, VecDeque<CallKey>>::new();
+    let mut paired_results = HashMap::<CallKey, Value>::new();
+    let mut result_call = HashMap::<usize, CallKey>::new();
+    let mut orphan_results = Vec::<(usize, Value)>::new();
     for (message_index, message) in prior.iter().enumerate() {
         if message["role"] == "assistant" {
             for (call_index, call) in message["tool_calls"].as_array().into_iter().flatten().enumerate() {
                 let Some(id) = call["id"].as_str() else { continue };
+                let key = (message_index, call_index);
                 let function = &call["function"];
                 let name = function["name"].as_str().unwrap_or("tool");
                 let args = function["arguments"].as_str()
@@ -292,24 +301,31 @@ fn archive_prior_tool_results(messages: &mut Vec<Value>) -> usize {
                 let args_text = serde_json::to_string(&args).unwrap_or_default();
                 let source = format!("{name}\0{args_text}");
                 let position = format!("{message_index}.{call_index}");
-                metadata.insert(id.to_string(), (name.to_string(), hint.to_string(), source, position));
+                metadata.insert(key, (name.to_string(), hint.to_string(), source, position));
+                pending.entry(id.to_string()).or_default().push_back(key);
             }
         } else if message["role"] == "tool" {
             if let Some(id) = message["tool_call_id"].as_str() {
-                results.entry(id.to_string()).or_insert_with(|| message.clone());
-                result_positions.entry(id.to_string()).or_insert(message_index);
+                if let Some(key) = pending.get_mut(id).and_then(VecDeque::pop_front) {
+                    paired_results.insert(key, message.clone());
+                    result_call.insert(message_index, key);
+                } else {
+                    orphan_results.push((message_index, message.clone()));
+                }
             }
         }
     }
-    if results.is_empty() {
+    if paired_results.is_empty() && orphan_results.is_empty() {
         return 0;
     }
 
-    let resolved: std::collections::HashSet<_> = results.keys().cloned().collect();
-    let mut records = HashMap::<String, Vec<Value>>::new();
+    let resolved_calls: std::collections::HashSet<_> = paired_results.keys().copied().collect();
+    let mut records = HashMap::<CallKey, Vec<Value>>::new();
+    let mut orphan_records = HashMap::<usize, Vec<Value>>::new();
     let mut replaced_archive_revisions = std::collections::HashSet::<(String, String)>::new();
     struct Plan {
-        id: String,
+        key: Option<CallKey>,
+        result_index: usize,
         name: String,
         hint: String,
         source: String,
@@ -319,36 +335,47 @@ fn archive_prior_tool_results(messages: &mut Vec<Value>) -> usize {
         revision_hash: String,
     }
     let mut plans = Vec::new();
-    let mut latest_revision = HashMap::<(String, String), (String, (usize, usize))>::new();
-    for (id, result) in &results {
-        let (name, hint, source, position, order) = metadata.get(id).map(|(name, hint, source, position)| {
-            let mut parts = position.split('.').filter_map(|part| part.parse::<usize>().ok());
-            (name.clone(), hint.clone(), source.clone(), position.clone(), (parts.next().unwrap_or_default(), parts.next().unwrap_or_default()))
-        }).unwrap_or_else(|| {
-            let name = result["name"].as_str().unwrap_or("tool").to_string();
-            let source = format!("{name}\0orphan\0{id}");
-            let position = result_positions.get(id).copied().unwrap_or_default().to_string();
-            let order = position.parse::<usize>().unwrap_or_default();
-            (name, "unknown".to_string(), source, position, (order, 0))
-        });
+    for (key, result) in &paired_results {
+        let (name, hint, source, position) = metadata.get(key).expect("paired call metadata");
         // Tool content can be a string or an array of text parts. Keep every
         // text part instead of silently replacing structured output with empty text.
-        let body = normalize_tool_output(&name, result);
+        let body = normalize_tool_output(name, result);
         let source_hash = archive_hash(&source);
         let revision_hash = archive_hash(&body);
         replaced_archive_revisions.insert((source_hash[..12].to_string(), revision_hash[..12].to_string()));
-        let key = (source_hash.clone(), revision_hash.clone());
-        if latest_revision.get(&key).is_none_or(|(_, previous)| order > *previous) {
-            latest_revision.insert(key, (id.clone(), order));
-        }
         plans.push(Plan {
-            id: id.clone(), name, hint, source, position, body, source_hash, revision_hash,
+            key: Some(*key), result_index: key.0, name: name.clone(), hint: hint.clone(), source: source.clone(), position: position.clone(), body, source_hash, revision_hash,
         });
+    }
+    for (result_index, result) in orphan_results {
+        let name = result["name"].as_str().unwrap_or("tool").to_string();
+        let source = format!("{name}\0orphan\0{result_index}");
+        let position = result_index.to_string();
+        let body = normalize_tool_output(&name, &result);
+        let source_hash = archive_hash(&source);
+        let revision_hash = archive_hash(&body);
+        replaced_archive_revisions.insert((source_hash[..12].to_string(), revision_hash[..12].to_string()));
+        plans.push(Plan {
+            key: None, result_index, name, hint: "unknown".to_string(), source, position, body, source_hash, revision_hash,
+        });
+    }
+    let mut latest_revision = HashMap::<(String, String), (Option<CallKey>, usize, (usize, usize))>::new();
+    for plan in &plans {
+        let key = (plan.source_hash.clone(), plan.revision_hash.clone());
+        let order = plan.key.unwrap_or((plan.result_index, 0));
+        if latest_revision.get(&key).is_none_or(|(_, _, previous)| order > *previous) {
+            latest_revision.insert(key, (plan.key, plan.result_index, order));
+        }
     }
     for plan in plans {
         let key = (plan.source_hash.clone(), plan.revision_hash.clone());
-        if latest_revision.get(&key).is_some_and(|(id, _)| id == &plan.id) {
-            records.insert(plan.id, tool_archive_records(&plan.name, &plan.hint, &plan.source, &plan.position, &plan.body));
+        if latest_revision.get(&key).is_some_and(|(call_key, result_index, _)| *call_key == plan.key && *result_index == plan.result_index) {
+            let archive = tool_archive_records(&plan.name, &plan.hint, &plan.source, &plan.position, &plan.body);
+            if let Some(call_key) = plan.key {
+                records.insert(call_key, archive);
+            } else {
+                orphan_records.insert(plan.result_index, archive);
+            }
         }
     }
 
@@ -366,16 +393,12 @@ fn archive_prior_tool_results(messages: &mut Vec<Value>) -> usize {
                 continue;
             }
             let mut unresolved = Vec::new();
-            for call in calls {
-                let Some(id) = call["id"].as_str() else {
-                    unresolved.push(call);
-                    continue;
-                };
-                if !resolved.contains(id) {
+            for (call_index, call) in calls.into_iter().enumerate() {
+                if !resolved_calls.contains(&(index, call_index)) {
                     unresolved.push(call);
                     continue;
                 }
-                if let Some(items) = records.remove(id) {
+                if let Some(items) = records.remove(&(index, call_index)) {
                     archived += items.len();
                     output.extend(items);
                 }
@@ -386,10 +409,14 @@ fn archive_prior_tool_results(messages: &mut Vec<Value>) -> usize {
                 output.push(json!({"role":"assistant", "tool_calls": unresolved}));
             }
         } else if message["role"] == "tool" {
-            let id = message["tool_call_id"].as_str().unwrap_or_default();
-            if let Some(items) = records.remove(id) {
+            if result_call.contains_key(&index) {
+                continue;
+            }
+            if let Some(items) = orphan_records.remove(&index) {
                 archived += items.len();
                 output.extend(items);
+            } else {
+                output.push(message);
             }
         } else if message["role"] == "user" {
             let replaces = message["content"].as_str()
@@ -1727,6 +1754,40 @@ mod tests {
             TOOL_FOCUS_TAIL,
         );
         assert_eq!(enriched_question(&empty_sources), Some("Which quantity is stated?"));
+        let tdp_prefixed = format!(
+            "<tdp id=\"req-1\" status=\"complete\">rows[1]{{rate}}:\n9\n</tdp>\n\n{}",
+            inject::compose_with(inject::Format::Tablinum, "Which quantity is stated?", &prior, "prior", TOOL_FOCUS_TAIL)
+        );
+        assert_eq!(enriched_question(&tdp_prefixed), Some("Which quantity is stated?"));
+        let tdp_plain = "<tdp id=\"req-2\" status=\"complete\">rows[1]{rate}:\n9\n</tdp>\n\nWhat is the rate?";
+        assert_eq!(enriched_question(tdp_plain), Some("What is the rate?"));
+    }
+
+    #[test]
+    fn reused_tool_call_ids_keep_each_rounds_result_with_its_own_source() {
+        let mut messages = vec![
+            json!({"role":"user", "content":"Original task."}),
+            json!({"role":"assistant", "tool_calls":[
+                {"id":"reused", "function":{"name":"read_file", "arguments":"{\"path\":\"/docs/A.txt\"}"}}
+            ]}),
+            json!({"role":"tool", "tool_call_id":"reused", "content":"Estimate from A: USD 11"}),
+            json!({"role":"assistant", "tool_calls":[
+                {"id":"reused", "function":{"name":"read_file", "arguments":"{\"path\":\"/docs/B.txt\"}"}}
+            ]}),
+            json!({"role":"tool", "tool_call_id":"reused", "content":"Estimate from B: USD 22"}),
+            json!({"role":"user", "content":"Compare the estimates."}),
+        ];
+        assert_eq!(archive_prior_tool_results(&mut messages), 2);
+        let archive: Vec<_> = messages.iter()
+            .filter(|message| message["role"] == "user" && message["content"].as_str().unwrap_or("").starts_with("[read_file |"))
+            .map(|message| message["content"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(archive.len(), 2, "each occurrence must be archived");
+        assert!(archive[0].starts_with("[read_file | file hints: A.txt |"), "{}", archive[0]);
+        assert!(archive[0].contains("Estimate from A: USD 11"));
+        assert!(archive[1].starts_with("[read_file | file hints: B.txt |"), "{}", archive[1]);
+        assert!(archive[1].contains("Estimate from B: USD 22"));
+        assert!(!messages.iter().any(|message| message["role"] == "tool"));
     }
 
     #[test]
@@ -2193,6 +2254,36 @@ mod tests {
         assert!(enriched_prompt.contains("Existing retrieved note"));
         assert!(enriched_prompt.contains("Item A quantity 2"), "scoped archive evidence is appended");
         assert!(enriched_prompt.matches(inject::V1_HEAD).count() >= 2, "the prior injection is retained");
+
+        let mut tdp_replay = small_tool_request();
+        tdp_replay["max_tokens"] = json!(6_000);
+        let question = inject::compose_with(
+            inject::Format::Tablinum,
+            "What quantity is stated for Item A?",
+            &[inject::Src { table: "memory", title: "prior", text: "Existing retrieved note" }],
+            "tdp-replay",
+            TOOL_FOCUS_TAIL,
+        );
+        *tdp_replay["messages"].as_array_mut().unwrap().last_mut().unwrap() = json!({
+            "role":"user",
+            "content":format!("<tdp id=\"replay\" status=\"complete\">rows[1]{{quantity}}:\n2\n</tdp>\n\n{question}")
+        });
+        let tdp_response = reqwest::Client::new()
+            .post(format!("http://{proxy_addr}/v1/chat/completions"))
+            .header("x-ledger", "on")
+            .header("x-ledger-window", "0")
+            .header("x-session-id", "tdp-replay-regression")
+            .json(&tdp_replay)
+            .send()
+            .await
+            .unwrap();
+        assert!(tdp_response.status().is_success());
+        tdp_response.bytes().await.unwrap();
+        let tdp_upstream = seen.lock().unwrap().clone().unwrap();
+        let tdp_prompt = tdp_upstream["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        assert!(tdp_prompt.starts_with("<tdp id=\"replay\""));
+        assert!(tdp_prompt.contains("Item A quantity 2"), "TDP-prefixed replay retains scoped archive evidence");
+        assert!(tdp_prompt.matches("Assignment: ").count() >= 2);
 
         // A tool result from the turn before the follow-up must survive the
         // zero-window path even though the Python adapter keeps it native.
