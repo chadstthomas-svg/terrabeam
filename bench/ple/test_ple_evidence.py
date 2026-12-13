@@ -23,6 +23,10 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(schema["type"], "function")
         self.assertEqual(schema["function"]["name"], "ple_evidence_reconcile")
         self.assertEqual(schema["function"]["parameters"]["properties"]["mode"]["enum"], ["track"])
+        row_properties = schema["function"]["parameters"]["properties"]["rows"]["items"]["properties"]
+        self.assertIn("same row_id", row_properties["row_id"]["description"])
+        self.assertIn("USD/<the identical token>", row_properties["unit"]["description"])
+        self.assertIn("exception", row_properties["booked_amount"]["description"])
         with self.assertRaises(ValueError):
             tool_schema("answer_question")
 
@@ -161,6 +165,20 @@ class EvidenceTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["calculations"][0]["amount"], expected)
         self.assertEqual(result["calculations"][1]["amount"], expected)
+
+    def test_decimal_limits_do_not_inherit_caller_exponent_context(self):
+        from decimal import localcontext
+
+        with localcontext() as context:
+            context.Emax = 10
+            context.Emin = -10
+            result = ple_evidence_reconcile({"mode": "validate_pricing", "rows": [
+                claim("extreme", "quantity", "9" * 30, "ea"),
+                claim("extreme", "unit_price", "9" * 30, "USD/ea"),
+            ]})
+        expected = str((10 ** 30 - 1) ** 2)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["calculations"][0]["amount"], expected)
 
     def test_rejects_invalid_python_types_without_coercion(self):
         self.assertFalse(ple_evidence_reconcile({"mode": [], "rows": []})["ok"])
