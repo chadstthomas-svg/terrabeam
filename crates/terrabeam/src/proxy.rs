@@ -1217,7 +1217,9 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
                 let rec = tokio::task::block_in_place(|| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         // the turns before the question; a long last turn is a pasted document, its body is indexed too
-                        let (t, n) = ledger::conversation_borrowed(msgs);
+                        let cleaned = tool_focus.is_some().then(|| focused_tool_ledger_snapshot(msgs));
+                        let ledger_msgs = cleaned.as_deref().unwrap_or(msgs);
+                        let (t, n) = ledger::conversation_borrowed(ledger_msgs);
                         lg.recall_scoped(
                             &key,
                             &t,
