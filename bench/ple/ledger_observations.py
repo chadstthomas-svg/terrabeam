@@ -264,10 +264,12 @@ def wire_messages(messages, instruction, observations: Iterable):
             labels = []
             if count > 1:
                 labels.append(f"part {ordinal + 1}/{count}")
-            if len(display_sources.get(display, ())) > 1:
-                labels.append(f"source {source[:6]}")
-            if len(source_revisions.get(source, ())) > 1:
-                labels.append(f"rev {revision[:6]}")
+                labels.extend((f"source {source[:12]}", f"rev {revision[:12]}"))
+            else:
+                if len(display_sources.get(display, ())) > 1:
+                    labels.append(f"source {source[:12]}")
+                if len(source_revisions.get(source, ())) > 1:
+                    labels.append(f"rev {revision[:12]}")
             suffix = " | " + ", ".join(labels) if labels else ""
             message["content"] = (
                 f"[{message['_tb_tool_name']} | file hints: {message['_tb_file_hints']}{suffix}]\n"

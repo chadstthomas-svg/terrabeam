@@ -82,7 +82,7 @@ class Tests(unittest.TestCase):
         self.assertTrue(all("rev " in header for header in headers))
         self.assertTrue(all(f"part {index + 1}/{len(old)}" in headers[index]
                             for index in range(len(old))))
-        self.assertTrue(headers[-1].endswith("rev " + new[0][1]["_tb_revision_key"][:6] + "]"))
+        self.assertTrue(headers[-1].endswith("rev " + new[0][1]["_tb_revision_key"][:12] + "]"))
 
         # If the shorter reread is still represented by the native tail, only
         # that exact revision may be suppressed; old trailing chunks survive.
@@ -115,8 +115,9 @@ class Tests(unittest.TestCase):
         result = lo.wire_messages([], "task", observations)
         headers = [m["content"].split("\n", 1)[0] for m in result[:-1]]
         self.assertEqual(len(headers), 4)
-        self.assertTrue(headers[0].endswith("| part 1/4]"))
-        self.assertTrue(headers[-1].endswith("| part 4/4]"))
+        self.assertTrue(headers[0].startswith("[read_file | file hints: A.txt | part 1/4, source "))
+        self.assertIn(", rev ", headers[-1])
+        self.assertTrue(headers[-1].startswith("[read_file | file hints: A.txt | part 4/4, source "))
         self.assertTrue(all("source:" not in header for header in headers))
 
     def test_native_tail_is_bounded_and_full_output_stays_archived(self):
