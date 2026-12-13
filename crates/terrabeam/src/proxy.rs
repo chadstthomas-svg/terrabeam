@@ -109,6 +109,7 @@ fn archive_hash(text: &str) -> String {
     hex::encode(Sha256::digest(text.as_bytes()))
 }
 
+#[cfg(test)]
 fn archive_short_hash(text: &str) -> String {
     archive_hash(text)[..12].to_string()
 }
@@ -136,16 +137,24 @@ fn normalize_tool_output(name: &str, result: &Value) -> String {
 }
 
 fn enriched_question(text: &str) -> Option<&str> {
-    if text.starts_with("<tdp ") {
+    let mut text = text;
+    let mut wrappers = 0;
+    while text.starts_with("<tdp ") {
+        if wrappers >= 64 {
+            return None;
+        }
         let end = text.rfind("</tdp>")? + "</tdp>".len();
-        let base = text[end..].strip_prefix("\n\n")?;
-        return enriched_question(base).or_else(|| Some(inject::question_of(base).1.trim()));
+        text = text[end..].strip_prefix("\n\n")?;
+        wrappers += 1;
     }
     let start = inject::block_start(text).or_else(|| {
         (text.starts_with(inject::V1_HEAD)
             || text.starts_with("Sources retrieved from Rig's knowledge tables for the message below."))
         .then_some(0)
-    })?;
+    });
+    let Some(start) = start else {
+        return (wrappers > 0).then(|| inject::question_of(text).1.trim());
+    };
     let block = &text[start..];
     if block.starts_with(inject::V1_HEAD) {
         let tail = ["\n\nQuestion: ", "\n\nAssignment: "]
@@ -172,30 +181,44 @@ fn enriched_question(text: &str) -> Option<&str> {
 /// conversation tool syncs them as ledger evidence. Preserve the original long
 /// document prefix and question, but never promote injected notes into a source.
 fn original_turn_for_ledger(text: &str) -> Option<String> {
-    if text.starts_with("<tdp ") {
-        let end = text.rfind("</tdp>")? + "</tdp>".len();
-        let base = text[end..].strip_prefix("\n\n")?;
-        return Some(original_turn_for_ledger(base).unwrap_or_else(|| base.to_string()));
+    let mut base = text;
+    let mut tdp_wrappers = 0;
+    while base.starts_with("<tdp ") {
+        if tdp_wrappers >= 64 {
+            return None;
+        }
+        let end = base.rfind("</tdp>")? + "</tdp>".len();
+        base = base[end..].strip_prefix("\n\n")?;
+        tdp_wrappers += 1;
     }
-    let start = inject::block_start(text).or_else(|| {
-        (text.starts_with(inject::V1_HEAD)
-            || text.starts_with("Sources retrieved from Rig's knowledge tables for the message below."))
-            .then_some(0)
-    })?;
-    let question = enriched_question(text)?;
-    let prefix = &text[..start];
-    if prefix.is_empty() {
-        Some(question.to_string())
+    let question = enriched_question(text)?.to_string();
+    let mut prefix = base;
+    let mut stripped = 0;
+    while stripped < 64 {
+        let start = inject::block_start(prefix).or_else(|| {
+            (prefix.starts_with(inject::V1_HEAD)
+                || prefix.starts_with("Sources retrieved from Rig's knowledge tables for the message below."))
+                .then_some(0)
+        });
+        let Some(start) = start else { break };
+        prefix = &prefix[..start];
+        stripped += 1;
+    }
+    if stripped == 64 {
+        // Fail closed for pathological replay nesting; never index leftover injected notes.
+        return Some(question);
+    }
+    if stripped == 0 {
+        return (tdp_wrappers > 0).then(|| base.to_string());
+    }
+    let separator = if prefix.ends_with("\n\n") {
+        ""
+    } else if prefix.ends_with('\n') {
+        "\n"
     } else {
-        let separator = if prefix.ends_with("\n\n") {
-            ""
-        } else if prefix.ends_with('\n') {
-            "\n"
-        } else {
-            "\n\n"
-        };
-        Some(format!("{prefix}{separator}{question}"))
-    }
+        "\n\n"
+    };
+    Some(format!("{prefix}{separator}{question}"))
 }
 
 fn focused_tool_ledger_snapshot(messages: &[Value]) -> Vec<Value> {
@@ -2015,6 +2038,49 @@ mod tests {
         assert_eq!(replayed_user, original);
         assert!(!replayed_user.contains("Injected note says quantity 999."));
         assert!(!replayed_user.contains(inject::V1_HEAD));
+    }
+
+    #[test]
+    fn focused_snapshot_strips_repeated_nested_enrichment_and_keeps_document() {
+        let original = format!(
+            "{}\n\nWhat quantity is stated in the pasted document?",
+            "Original document row: quantity 5.\n".repeat(700)
+        );
+        let q = inject::question_of(&original).1;
+        let first = compose_retrieval(
+            inject::Format::Tablinum,
+            &original,
+            q,
+            &[inject::Src { table: "memory", title: "first", text: "First injected note: quantity 999." }],
+            "first-replay",
+            TOOL_FOCUS_TAIL,
+            true,
+        );
+        let q = enriched_question(&first).unwrap();
+        let second_question = question_with_tool_warning(inject::Format::Sources, q, true);
+        let second = inject::render_with(
+            inject::Format::Sources,
+            &second_question,
+            &[inject::Src { table: "conversation", title: "second", text: "Second injected note: quantity 888." }],
+            "second-replay",
+            TOOL_FOCUS_TAIL,
+        );
+        let nested = format!(
+            "<tdp id=\"replay\" status=\"complete\">rows[1]{{quantity}}: 5</tdp>\n\n{first}\n\n{second}"
+        );
+        let snapshot = focused_tool_ledger_snapshot(&[
+            json!({"role":"user", "content":nested}),
+            json!({"role":"assistant", "content":"Checking the document."}),
+            json!({"role":"user", "content":"Compare with the estimate."}),
+        ]);
+        let (turns, _) = ledger::conversation_borrowed(&snapshot);
+        let replayed_user = turns.iter()
+            .find(|(role, _, _)| *role == ledger::Role::User)
+            .unwrap().2.as_ref();
+        assert_eq!(replayed_user, original);
+        assert!(!replayed_user.contains("First injected note"));
+        assert!(!replayed_user.contains("Second injected note"));
+        assert!(!replayed_user.contains("rows[1]"));
     }
 
     #[test]
