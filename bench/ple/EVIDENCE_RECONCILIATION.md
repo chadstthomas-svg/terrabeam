@@ -29,6 +29,10 @@ Each row has exactly these fields:
 
 Supported fields are `quantity`, `unit_price`, `fixed_amount`, and `note`.
 `booked_amount` is an optional extra property on a pricing exception row.
+For pricing, use the same `row_id` for an item's quantity and unit price.
+Quantity uses the exact unit token (`m`, `ea`, `box`, `LF`, etc.); the paired
+price must use `USD/<that exact token>`. A `fixed_amount` is a full line amount
+in `USD` and cannot be paired with quantity or unit price.
 Reconciliation groups by `(row_id, field)`. Each source's latest revision is
 considered. A non-fallback claim outranks a fallback claim, then greater
 explicit precedence, then a fixed claim. Revision numbers are not compared
