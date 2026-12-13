@@ -249,12 +249,28 @@ fn archive_prior_tool_results(messages: &mut Vec<Value>) -> usize {
     let resolved: std::collections::HashSet<_> = results.keys().cloned().collect();
     let mut records = HashMap::<String, Vec<Value>>::new();
     let mut replaced_archive_revisions = std::collections::HashSet::<(String, String)>::new();
+    struct Plan {
+        id: String,
+        name: String,
+        hint: String,
+        source: String,
+        position: String,
+        body: String,
+        source_hash: String,
+        revision_hash: String,
+    }
+    let mut plans = Vec::new();
+    let mut latest_revision = HashMap::<(String, String), (String, (usize, usize))>::new();
     for (id, result) in &results {
-        let (name, hint, source, position) = metadata.get(id).cloned().unwrap_or_else(|| {
+        let (name, hint, source, position, order) = metadata.get(id).map(|(name, hint, source, position)| {
+            let mut parts = position.split('.').filter_map(|part| part.parse::<usize>().ok());
+            (name.clone(), hint.clone(), source.clone(), position.clone(), (parts.next().unwrap_or_default(), parts.next().unwrap_or_default()))
+        }).unwrap_or_else(|| {
             let name = result["name"].as_str().unwrap_or("tool").to_string();
             let source = format!("{name}\0orphan\0{id}");
             let position = result_positions.get(id).copied().unwrap_or_default().to_string();
-            (name, "unknown".to_string(), source, position)
+            let order = position.parse::<usize>().unwrap_or_default();
+            (name, "unknown".to_string(), source, position, (order, 0))
         });
         // Tool content can be a string or an array of text parts. Keep every
         // text part instead of silently replacing structured output with empty text.
@@ -262,7 +278,19 @@ fn archive_prior_tool_results(messages: &mut Vec<Value>) -> usize {
         let source_hash = archive_hash(&source);
         let revision_hash = archive_hash(&body);
         replaced_archive_revisions.insert((source_hash[..12].to_string(), revision_hash[..12].to_string()));
-        records.insert(id.clone(), tool_archive_records(&name, &hint, &source, &position, &body));
+        let key = (source_hash.clone(), revision_hash.clone());
+        if latest_revision.get(&key).is_none_or(|(_, previous)| order > *previous) {
+            latest_revision.insert(key, (id.clone(), order));
+        }
+        plans.push(Plan {
+            id: id.clone(), name, hint, source, position, body, source_hash, revision_hash,
+        });
+    }
+    for plan in plans {
+        let key = (plan.source_hash.clone(), plan.revision_hash.clone());
+        if latest_revision.get(&key).is_some_and(|(id, _)| id == &plan.id) {
+            records.insert(plan.id, tool_archive_records(&plan.name, &plan.hint, &plan.source, &plan.position, &plan.body));
+        }
     }
 
     let mut output = Vec::with_capacity(messages.len());
@@ -1788,6 +1816,26 @@ mod tests {
         assert!(records.iter().any(|message| message["content"].as_str().unwrap().contains("observation: 0.1 | part 2/")));
         let worst_header = tool_archive_records(&"工具".repeat(20), &"界".repeat(48), "source", "0.0", &"😀".repeat(1_000));
         assert!(worst_header.iter().all(|message| message["content"].as_str().unwrap().len() <= 600));
+    }
+
+    #[test]
+    fn repeated_promoted_reads_keep_only_latest_identical_revision() {
+        let mut messages = vec![
+            json!({"role":"assistant", "tool_calls":[
+                {"id":"old", "function":{"name":"read_file", "arguments":"{\"path\":\"/docs/A.txt\"}"}}
+            ]}),
+            json!({"role":"tool", "tool_call_id":"old", "content":"quantity 17"}),
+            json!({"role":"assistant", "tool_calls":[
+                {"id":"new", "function":{"name":"read_file", "arguments":"{\"path\":\"/docs/A.txt\"}"}}
+            ]}),
+            json!({"role":"tool", "tool_call_id":"new", "content":"quantity 17"}),
+            json!({"role":"user", "content":"Current follow-up."}),
+        ];
+        assert_eq!(archive_prior_tool_results(&mut messages), 1);
+        let records = messages.iter().filter(|message| message["role"] == "user" && message["content"].as_str().is_some_and(|s| s.starts_with("[read_file"))).collect::<Vec<_>>();
+        assert_eq!(records.len(), 1);
+        assert!(records[0]["content"].as_str().unwrap().contains("observation: 2.0 | part 1/1]\nquantity 17"));
+        assert!(!messages.iter().any(|message| message["role"] == "tool"));
     }
 
     #[test]

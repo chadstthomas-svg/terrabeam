@@ -62,7 +62,10 @@ def observation_chunks(tool_name, args, result, call_id):
     source_spec = json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
     source_key = hashlib.sha256(f"{tool_name}\0{source_spec}".encode()).hexdigest()[:20]
     revision_key = hashlib.sha256(result.encode()).hexdigest()[:12]
-    header_template = f"[{tool_name[:32]} | file hints: {label} | rev: {revision_key}:00000000:0000000000000000]\n"
+    header_template = (
+        f"[{tool_name[:32]} | file hints: {label} | part 999999999999/999999999999, "
+        f"source {source_key[:12]}, rev {revision_key}]\n"
+    )
     # Stay inside ledger::WHOLE (600 bytes), repeating provenance on each unit.
     limit = 600 - len(header_template.encode())
     buf = None
@@ -191,6 +194,24 @@ def bounded_agent_rounds(messages, turns=3, archived_call_ids=None):
     return [msg for group in groups for msg in group], overflow_ids
 
 
+def _retain_incomplete_archived_calls(tail, archived_call_ids):
+    """Keep native protocol only for calls whose complete archive is missing."""
+    retained = []
+    live_call_ids = set()
+    for message in tail:
+        if message["role"] == "assistant":
+            calls = message.get("tool_calls") or []
+            incomplete = [call for call in calls if call.get("id") not in archived_call_ids]
+            if incomplete:
+                copied = copy.deepcopy(message)
+                copied["tool_calls"] = incomplete
+                retained.append(copied)
+                live_call_ids.update(call.get("id") for call in incomplete if call.get("id") is not None)
+        elif message["role"] == "tool" and message.get("tool_call_id") in live_call_ids:
+            retained.append(message)
+    return retained
+
+
 def wire_messages(messages, instruction, observations: Iterable):
     observations = [(call_id, copy.deepcopy(message)) for call_id, message in observations]
     archive_parts = {}
@@ -208,26 +229,16 @@ def wire_messages(messages, instruction, observations: Iterable):
         if expected > 0 and ordinals == set(range(expected))
     }
     tail, overflow_ids = bounded_agent_rounds(messages, archived_call_ids=archived_call_ids)
+    tail = _retain_incomplete_archived_calls(tail, archived_call_ids)
     recent_ids = {m.get("tool_call_id") for m in tail
                   if m["role"] == "tool" and m.get("tool_call_id") not in overflow_ids}
     latest_user_index = max((i for i, msg in enumerate(messages) if msg["role"] == "user"), default=-1)
-    earlier_call_ids = {
-        call.get("id")
-        for message in (messages[:latest_user_index] if latest_user_index >= 0 else [])
-        if message["role"] == "assistant"
-        for call in message.get("tool_calls") or []
-        if call.get("id") is not None
-    }
-    earlier_tail, current_tail = [], []
-    active_earlier = False
-    for message in tail:
+    call_positions = {}
+    for message_index, message in enumerate(messages):
         if message["role"] == "assistant":
-            active_earlier = any(call.get("id") in earlier_call_ids
-                                 for call in message.get("tool_calls") or [])
-        elif message["role"] == "tool":
-            active_earlier = message.get("tool_call_id") in earlier_call_ids
-        destination = earlier_tail if active_earlier else current_tail
-        destination.append(message)
+            for call_index, call in enumerate(message.get("tool_calls") or []):
+                if call.get("id") is not None:
+                    call_positions[call["id"]] = (message_index, call_index)
     system = [messages[0]] if messages and messages[0]["role"] == "system" else []
     latest_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), instruction)
     query = instruction
@@ -236,12 +247,12 @@ def wire_messages(messages, instruction, observations: Iterable):
     recent_keys = {m.get("_tb_archive_key") for cid, m in observations
                    if cid in recent_ids and m.get("_tb_archive_key") is not None}
     latest = {}
-    for index, (_, message) in enumerate(observations):
+    for index, (call_id, message) in enumerate(observations):
         archive_key = message.get("_tb_archive_key")
         key = ("source", archive_key) if archive_key is not None else ("single", index)
         if archive_key not in recent_keys:
-            latest[key] = (index, message)
-    archived = [message for _, message in sorted(latest.values(), key=lambda item: item[0])]
+            latest[key] = (index, call_id, message, message.get("_tb_archive_ordinal", 0))
+    archived_entries = sorted(latest.values(), key=lambda item: item[0])
     display_sources = {}
     source_revisions = {}
     # Keep revision labels even when the newest revision is represented in the
@@ -253,7 +264,7 @@ def wire_messages(messages, instruction, observations: Iterable):
         if source is not None:
             display_sources.setdefault(display, set()).add(source)
             source_revisions.setdefault(source, set()).add(message.get("_tb_revision_key"))
-    for message in archived:
+    for _, _, message, _ in archived_entries:
         if "_tb_archive_body" in message:
             source = message["_tb_source_key"]
             ordinal = message["_tb_archive_ordinal"]
@@ -284,4 +295,25 @@ def wire_messages(messages, instruction, observations: Iterable):
         message.pop("_tb_revision_key", None)
         message.pop("_tb_archive_ordinal", None)
         message.pop("_tb_archive_count", None)
-    return [*system, *archived, *earlier_tail, {"role": "user", "content": query}, *current_tail]
+    prior_items = []
+    current_items = []
+    fallback = len(messages)
+    for serial, (index, call_id, message, ordinal) in enumerate(archived_entries):
+        position = call_positions.get(call_id, (fallback + index, 0))
+        item = ((position[0], position[1], 1, ordinal, serial), message)
+        (prior_items if position[0] < latest_user_index or call_id not in call_positions else current_items).append(item)
+    for serial, message in enumerate(tail):
+        if message["role"] == "assistant":
+            ids = [call.get("id") for call in message.get("tool_calls") or []]
+            positions = [call_positions[cid] for cid in ids if cid in call_positions]
+            position = min(positions) if positions else (fallback + serial, 0)
+            phase = 0
+        else:
+            call_id = message.get("tool_call_id")
+            position = call_positions.get(call_id, (fallback + serial, 0))
+            phase = 2
+        item = ((position[0], position[1], phase, serial, serial), message)
+        (prior_items if position[0] < latest_user_index else current_items).append(item)
+    prior = [message for _, message in sorted(prior_items, key=lambda item: item[0])]
+    current = [message for _, message in sorted(current_items, key=lambda item: item[0])]
+    return [*system, *prior, {"role": "user", "content": query}, *current]
