@@ -110,13 +110,15 @@ def ple_evidence_reconcile(payload):
     selected, superseded, conflicts = [], [], []
     for (row_id, field), candidates in sorted(grouped.items()):
         candidates, older_revisions = _current_revisions(candidates)
+        candidates.sort(key=_canonical_key)
+        older_revisions.sort(key=_canonical_key)
         best_rank = max(_rank(row) for row in candidates)
         tied = [row for row in candidates if _rank(row) == best_rank]
         signatures = {_signature(row) for row in tied}
         if len(signatures) > 1:
             conflicts.append({
                 "row_id": row_id, "field": field,
-                "candidates": [_public(row) for row in sorted(tied, key=lambda r: r["source"])],
+                "candidates": [_public(row) for row in sorted(tied, key=_canonical_key)],
             })
             superseded.extend(_public(row) for row in candidates if row not in tied)
             superseded.extend(_public(row) for row in older_revisions)
@@ -194,7 +196,14 @@ def _current_revisions(rows):
         latest = max(row["revision"] for row in source_rows)
         current.extend(row for row in source_rows if row["revision"] == latest)
         older.extend(row for row in source_rows if row["revision"] != latest)
-    return current, older
+    return sorted(current, key=_canonical_key), sorted(older, key=_canonical_key)
+
+
+def _canonical_key(row):
+    return tuple(str(row.get(key, "")) for key in (
+        "source", "revision", "precedence", "fallback", "fixed", "field",
+        "value", "unit", "exception", "booked_amount", "evidence",
+    ))
 
 
 def _rank(row):
