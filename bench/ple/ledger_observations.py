@@ -3,6 +3,7 @@ import copy
 import hashlib
 import json
 import re
+from bisect import bisect_left
 from collections.abc import Iterable
 
 FILE = re.compile(r"[\w.-]+\.(?:pdf|xlsx?|csv|txt|docx?|pptx|json|dxf|md)\b", re.I)
@@ -295,6 +296,7 @@ def wire_messages(messages, instruction, observations: Iterable):
     latest_user_index = max((i for i, msg in enumerate(messages) if msg["role"] == "user"), default=-1)
     call_positions = {}
     identity_positions = {}
+    identity_round_positions = {}
     pending = {}
     historical_call_ids = set()
     call_id_counts = {}
@@ -321,6 +323,7 @@ def wire_messages(messages, instruction, observations: Iterable):
                 identity = (call_id, source, revision)
                 expected_by_id.setdefault(call_id, set()).add(identity)
                 identity_positions[identity] = position
+                identity_round_positions[identity] = (position[0], 0)
     archived_call_ids = set()
     observed_ids = {identity[0] for identity in archive_parts}
     for call_id in observed_ids:
@@ -407,22 +410,45 @@ def wire_messages(messages, instruction, observations: Iterable):
                 f"[{message['_tb_tool_name']} | file hints: {message['_tb_file_hints']}{suffix}]\n"
                 f"{message['_tb_archive_body']}"
             )
-        message.pop("_tb_archive_key", None)
-        message.pop("_tb_source_key", None)
-        message.pop("_tb_tool_name", None)
-        message.pop("_tb_file_hints", None)
-        message.pop("_tb_archive_body", None)
-        message.pop("_tb_content_key", None)
-        message.pop("_tb_revision_key", None)
-        message.pop("_tb_archive_ordinal", None)
-        message.pop("_tb_archive_count", None)
     prior_items = []
     current_items = []
-    fallback = len(messages)
+    # Anchor archive-list positions to the actual native rounds when identities
+    # survive in the request history. Keep all observation entries as anchors,
+    # including partial parts that are suppressed from archive output.
+    observation_anchors = []
+    for observation_index, (call_id, message) in enumerate(observations):
+        identity = (call_id, message.get("_tb_source_key"), message.get("_tb_revision_key"))
+        position = identity_round_positions.get(identity)
+        has_source_revision = identity[1] is not None or identity[2] is not None
+        if position is None and not has_source_revision and call_id_counts.get(call_id, 0) == 1:
+            position = call_positions.get(call_id)
+        if position is not None:
+            observation_anchors.append((observation_index, position))
+    anchor_indexes = [index for index, _ in observation_anchors]
+
     for serial, (index, call_id, message, ordinal) in enumerate(archived_entries):
         identity = (call_id, message.get("_tb_source_key"), message.get("_tb_revision_key"))
-        position = identity_positions.get(identity, call_positions.get(call_id, (fallback + index, 0)))
-        item = ((position[0], position[1], 1, ordinal, serial), [message])
+        position = identity_positions.get(identity)
+        has_source_revision = identity[1] is not None or identity[2] is not None
+        if position is None and not has_source_revision and call_id_counts.get(call_id, 0) == 1:
+            position = call_positions.get(call_id)
+        if position is not None:
+            sort_key = (position[0], position[1], 1, ordinal, serial)
+        else:
+            anchor_index = bisect_left(anchor_indexes, index)
+            previous = observation_anchors[anchor_index - 1] if anchor_index else None
+            following = observation_anchors[anchor_index] if anchor_index < len(observation_anchors) else None
+            if following is not None:
+                # Place missing older observations immediately before their next
+                # surviving native round; never move them to the newest edge.
+                sort_key = (following[1][0], following[1][1] - 1, 1, ordinal, serial)
+            elif previous is not None:
+                sort_key = (previous[1][0], previous[1][1] + 1, 1, ordinal, serial)
+            else:
+                # With no surviving identity anchor, preserve archive chronology
+                # at the beginning of retained history rather than implying recency.
+                sort_key = (-1, 0, 1, index, serial)
+        item = (sort_key, [message])
         prior_items.append(item)
     native_round = []
     round_serial = 0

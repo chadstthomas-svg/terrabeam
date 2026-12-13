@@ -236,6 +236,40 @@ class Tests(unittest.TestCase):
         native = next(m for m in result if m.get("tool_call_id") == "partial")
         self.assertEqual(native["content"], full)
 
+    def test_truncated_history_places_older_archive_before_matched_reused_id_round(self):
+        older = "historical estimate: USD 11"
+        current = "current estimate row " * 100
+        call_id = "reused"
+        messages = [
+            {"role": "user", "content": "Original assignment."},
+            {"role": "assistant", "tool_calls": [
+                {"id": "A", "function": {"name": "read_file", "arguments": {"path": "/docs/A.txt"}}},
+                {"id": call_id, "function": {"name": "read_file", "arguments": {"path": "/docs/current.txt"}}},
+                {"id": "C", "function": {"name": "read_file", "arguments": {"path": "/docs/C.txt"}}},
+            ]},
+            {"role": "tool", "tool_call_id": "A", "content": "parallel A"},
+            {"role": "tool", "tool_call_id": call_id, "content": current},
+            {"role": "tool", "tool_call_id": "C", "content": "parallel C"},
+            {"role": "user", "content": "Follow up on the current estimate."},
+        ]
+        old_archive = list(lo.observation_chunks("read_file", {"path": "/docs/older.txt"}, older, call_id))
+        current_archive = list(lo.observation_chunks("read_file", {"path": "/docs/current.txt"}, current, call_id))
+        self.assertGreater(len(current_archive), 1)
+        # This mirrors the prepared harness: observations are accumulated in
+        # emission order, while messages may contain only the recent tail.
+        result = lo.wire_messages(messages, "Original assignment.", [*old_archive, current_archive[0]])
+        old_index = next(i for i, message in enumerate(result) if older in message.get("content", ""))
+        native_index = next(i for i, message in enumerate(result) if message.get("role") == "assistant")
+        native_calls = result[native_index]["tool_calls"]
+        retained_tools = [message["tool_call_id"] for message in result
+                          if message.get("role") == "tool"]
+        query_index = next(i for i, message in enumerate(result)
+                           if message.get("role") == "user" and "Current step:" in message.get("content", ""))
+        self.assertLess(old_index, native_index)
+        self.assertEqual([call["id"] for call in native_calls], ["A", call_id, "C"])
+        self.assertEqual(retained_tools, ["A", call_id, "C"])
+        self.assertLess(native_index, query_index)
+
     def test_partial_earlier_round_survives_user_followup_without_stale_prose(self):
         earlier = "important older evidence " * 30
         current = "current result"
