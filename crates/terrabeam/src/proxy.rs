@@ -168,6 +168,50 @@ fn enriched_question(text: &str) -> Option<&str> {
     None
 }
 
+/// Strip proxy-added retrieval text from replayed user turns before the focused
+/// conversation tool syncs them as ledger evidence. Preserve the original long
+/// document prefix and question, but never promote injected notes into a source.
+fn original_turn_for_ledger(text: &str) -> Option<String> {
+    if text.starts_with("<tdp ") {
+        let end = text.rfind("</tdp>")? + "</tdp>".len();
+        let base = text[end..].strip_prefix("\n\n")?;
+        return Some(original_turn_for_ledger(base).unwrap_or_else(|| base.to_string()));
+    }
+    let start = inject::block_start(text).or_else(|| {
+        (text.starts_with(inject::V1_HEAD)
+            || text.starts_with("Sources retrieved from Rig's knowledge tables for the message below."))
+            .then_some(0)
+    })?;
+    let question = enriched_question(text)?;
+    let prefix = &text[..start];
+    if prefix.is_empty() {
+        Some(question.to_string())
+    } else {
+        let separator = if prefix.ends_with("\n\n") {
+            ""
+        } else if prefix.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        Some(format!("{prefix}{separator}{question}"))
+    }
+}
+
+fn focused_tool_ledger_snapshot(messages: &[Value]) -> Vec<Value> {
+    let mut snapshot = messages.to_vec();
+    for index in 0..snapshot.len() {
+        if snapshot[index]["role"] != "user" {
+            continue;
+        }
+        let text = history::text_of(&snapshot[index]);
+        if let Some(original) = original_turn_for_ledger(&text) {
+            inject::replace_text(&mut snapshot, index, original);
+        }
+    }
+    snapshot
+}
+
 fn compose_retrieval(
     format: inject::Format,
     original: &str,
@@ -1088,6 +1132,16 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
             archive_prior_tool_results(msgs);
         }
     }
+    let tool_ledger_msgs = if tool_focus.is_some()
+        && ledger_on
+        && px.toolset.conversation
+        && !is_off(&tflag, &th)
+        && px.ledger.as_ref().is_some_and(|l| l.cfg.mode == ledger::Mode::Both)
+    {
+        v["messages"].as_array().map(|messages| focused_tool_ledger_snapshot(messages))
+    } else {
+        None
+    };
     // Evaluate after history restoration so any repaired assistant turns make this
     // a mixed history and force the ordinary retrieval path.
     let prev_user = v["messages"]
@@ -1315,16 +1369,6 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
             _ => None,
         },
         None => px.ledger.as_ref().and_then(|l| l.cfg.window),
-    };
-    let tool_ledger_msgs = if tool_focus.is_some()
-        && ledger_on
-        && px.toolset.conversation
-        && !is_off(&tflag, &th)
-        && px.ledger.as_ref().is_some_and(|l| l.cfg.mode == ledger::Mode::Both)
-    {
-        v["messages"].as_array().cloned()
-    } else {
-        None
     };
     if !tool_passthrough {
         if let (Some(wt), Some(msgs)) =
@@ -1939,6 +1983,36 @@ mod tests {
         assert!(focused.starts_with(&document_prefix));
         assert!(focused.contains(TOOL_SOURCES_WARNING));
         assert!(focused.ends_with("What is the rate?"));
+    }
+
+    #[test]
+    fn focused_tool_snapshot_strips_long_replayed_injection_from_ledger_evidence() {
+        let original = format!(
+            "{}\n\nWhat quantity is stated in the pasted document?",
+            "Original document row: quantity 5.\n".repeat(700)
+        );
+        assert!(original.len() > inject::LONG);
+        let enriched = inject::compose_with(
+            inject::Format::Tablinum,
+            &original,
+            &[inject::Src { table: "memory", title: "retrieved", text: "Injected note says quantity 999." }],
+            "long-replay",
+            TOOL_FOCUS_TAIL,
+        );
+        assert!(enriched.len() > inject::LONG);
+        let messages = vec![
+            json!({"role":"user", "content":enriched}),
+            json!({"role":"assistant", "content":"I will check the document."}),
+            json!({"role":"user", "content":"Compare the quantity with the estimate."}),
+        ];
+        let snapshot = focused_tool_ledger_snapshot(&messages);
+        let (turns, _) = ledger::conversation_borrowed(&snapshot);
+        let replayed_user = turns.iter()
+            .find(|(role, _, _)| *role == ledger::Role::User)
+            .unwrap().2.as_ref();
+        assert_eq!(replayed_user, original);
+        assert!(!replayed_user.contains("Injected note says quantity 999."));
+        assert!(!replayed_user.contains(inject::V1_HEAD));
     }
 
     #[test]
