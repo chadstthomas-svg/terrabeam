@@ -42,11 +42,14 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn("quoted source text", result["selected"][0]["evidence"])
 
     def test_equal_rank_disagreement_is_unresolved(self):
-        result = ple_evidence_reconcile({"mode": "track", "rows": [
+        rows = [
             claim("x", "note", "red", "text", "A", evidence="A says red"),
             claim("x", "note", "blue", "text", "B", evidence="B says blue"),
-        ]})
+        ]
+        result = ple_evidence_reconcile({"mode": "track", "rows": rows})
+        reversed_result = ple_evidence_reconcile({"mode": "track", "rows": list(reversed(rows))})
         self.assertFalse(result["ok"])
+        self.assertEqual(result, reversed_result)
         self.assertEqual(len(result["conflicts"]), 1)
         self.assertEqual(result["selected"], [])
 
