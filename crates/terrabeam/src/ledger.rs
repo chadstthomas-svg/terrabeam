@@ -1223,12 +1223,45 @@ mod tests {
             vec![(3.0, first_sentence), (2.0, first_sentence), (1.0, second_sentence)],
             2,
             |u| match unit_sent(u) {
-                1 => "the current valve rate is USD 9".to_owned(),
-                2 => "the pump quantity is 4 units".to_owned(),
+                1 => "[source: file:0:hash]\nvalve,2,USD 9".to_owned(),
+                2 => "[source: file:1:hash]\nvalve,2,USD 9".to_owned(),
                 _ => String::new(),
             },
         );
         assert_eq!(selected, vec![(3.0, first_sentence), (1.0, second_sentence)]);
+    }
+
+    #[test]
+    fn focused_recall_preserves_identical_rows_at_distinct_archive_positions() {
+        let l = Ledger::new(Cfg::default(), None, None);
+        let mut turns = (0..100)
+            .map(|i| {
+                (
+                    Role::User,
+                    i as u32,
+                    Cow::Owned(format!("balcony tomato gardening note number {i}")),
+                )
+            })
+            .collect::<Vec<_>>();
+        turns.extend([
+            "[source: abc:00000000:rowhash]\nbudget memo valve,2,USD 9",
+            "[source: abc:00000001:rowhash]\nbudget memo valve,2,USD 9",
+            "[source: abc:00000002:rowhash]\nbudget memo valve,2,USD 9",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, text)| (Role::User, (100 + i) as u32, Cow::Borrowed(*text))));
+        let r = l.recall_scoped(
+            "duplicate-row-archive",
+            &turns,
+            103,
+            "budget memo",
+            3,
+            false,
+            Some(&["budget memo".into()]),
+        );
+        let rows = r.hits.iter().filter(|h| h.text.contains("valve,2,USD 9")).count();
+        assert_eq!(rows, 3, "each source position is a distinct occurrence");
     }
 
     #[test]

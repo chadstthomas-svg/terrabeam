@@ -19,7 +19,9 @@ memory, library, TDP, sticky evidence, or proxy tool schemas could add more cont
 Other opted-in requests bypass the general minimum-text threshold and use focused
 retrieval. Native recent tool rounds are bounded to 4K serialized bytes; clipped
 results stay available in the untrusted archive. Older complete rounds are dropped
-before that budget is exceeded.
+only after every chunk of their tool output is archived. Source, chunk position, and
+content fingerprints deduplicate repeated reads while retaining identical rows and
+changed versions. Failed commands are archived with their status and diagnostics.
 Mixed or larger histories use focused retrieval. The heuristic reads recent quoted grep or rg patterns and
 instruction clauses. It can miss searches inside programs. File hints may refer to
 generated drafts or multiple files. They do not establish authority. Check the

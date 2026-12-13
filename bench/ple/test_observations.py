@@ -8,13 +8,22 @@ def chunks(result, cid="1"):
 
 class Tests(unittest.TestCase):
     def test_archive(self):
-        for body in ("exit code 2\nmissing", "exit code 0\n(no output)", "error: timeout"):
+        for body in ("exit code 0\n(no output)", "exit code 0\n"):
             self.assertEqual(chunks(body), [])
+        failed = chunks("exit code 2\nmissing")
+        self.assertIn("Command status: exit code 2", failed[0][1]["content"])
+        self.assertIn("missing", failed[0][1]["content"])
+        error = list(lo.observation_chunks("read_file", {"path": "A.txt"}, "error: timeout", "err"))
+        self.assertIn("error: timeout", error[0][1]["content"])
         rows = chunks("exit code 0\n" + "深" * 700 + "\npipe $56")
         self.assertTrue(all(len(m["content"].encode()) <= 600 for _, m in rows))
         self.assertTrue(all("price.csv" in m["content"] for _, m in rows))
         self.assertEqual(sum(m["content"].count("深") for _, m in rows), 700)
         self.assertIn("pipe $56", rows[-1][1]["content"])
+        repeated = chunks("exit code 0\n" + "valve,2,USD 9\n" * 100)
+        self.assertEqual(len(repeated), 3)
+        prompt = lo.wire_messages([], "sum the rows", repeated)
+        self.assertEqual(sum(m["content"].count("valve,2,USD 9") for m in prompt[:-1]), 100)
 
     def test_preserves_whitespace(self):
         rows = chunks("exit code 0\n  group:\n\n    price: USD 9\ncode    stays    spaced")
@@ -32,10 +41,25 @@ class Tests(unittest.TestCase):
         self.assertEqual(len(lo.wire_messages(tail, "task", archive)), 3)
 
     def test_archive_order_uses_last_occurrence(self):
-        a = {"role": "user", "content": "A latest"}
-        b = {"role": "user", "content": "B latest"}
+        a = {"role": "user", "content": "A latest", "_tb_archive_key": "A:0"}
+        b = {"role": "user", "content": "B latest", "_tb_archive_key": "B:0"}
         result = lo.wire_messages([], "task", [("1", a), ("2", b), ("3", a)])
         self.assertEqual([m["content"] for m in result[:-1]], ["B latest", "A latest"])
+        self.assertTrue(all("_tb_archive_key" not in m for m in result))
+
+    def test_repeated_reads_deduplicate_by_source_position(self):
+        a1 = chunks("exit code 0\n" + "A row\n" * 3, "a1")
+        b = list(lo.observation_chunks("bash", {"command": "cat B.txt"}, "exit code 0\nB row", "b"))
+        a2 = chunks("exit code 0\n" + "A row\n" * 3, "a2")
+        result = lo.wire_messages([], "task", [*a1, *b, *a2])
+        self.assertEqual([m["content"].split("\n", 1)[1] for m in result[:-1]], ["B row", "A row\nA row\nA row"])
+
+        old = list(lo.observation_chunks("bash", {"command": "cat A.txt"}, "exit code 0\nA version 1", "old"))
+        other = list(lo.observation_chunks("bash", {"command": "cat B.txt"}, "exit code 0\nB version", "other"))
+        new = list(lo.observation_chunks("bash", {"command": "cat A.txt"}, "exit code 0\nA version 2", "new"))
+        versions = lo.wire_messages([], "task", [*old, *other, *new])
+        self.assertEqual([m["content"].split("\n", 1)[1] for m in versions[:-1]],
+                         ["A version 1", "B version", "A version 2"])
 
     def test_native_tail_is_bounded_and_full_output_stays_archived(self):
         full = "".join(chr(0x4E00 + index) for index in range(5_000))
@@ -52,6 +76,37 @@ class Tests(unittest.TestCase):
         self.assertEqual(sum(sum(1 for char in m.get("content", "") if "\u4e00" <= char <= "\u9fff") for m in result
                              if "file hints:" in m.get("content", "")), len(full))
 
+    def test_failed_bash_diagnostics_are_archived_before_clipping(self):
+        failure = "exit code 2\n" + "trace frame\n" * 800 + "ROOT CAUSE: missing rate table"
+        messages = [
+            {"role": "user", "content": "Find the root cause."},
+            {"role": "assistant", "tool_calls": [{"id": "failed", "function": {"name": "bash", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "failed", "content": failure},
+        ]
+        unarchived, overflow = lo.bounded_agent_rounds(messages)
+        self.assertFalse(overflow)
+        self.assertEqual(next(m["content"] for m in unarchived if m["role"] == "tool"), failure)
+        observations = list(lo.observation_chunks("bash", {"command": "grep rate A.txt"}, failure, "failed"))
+        result = lo.wire_messages(messages, "Find the root cause.", observations)
+        native = next(m for m in result if m.get("tool_call_id") == "failed")
+        self.assertIn("full output is in the untrusted archive", native["content"])
+        archived = "\n".join(m.get("content", "") for m in result if "file hints:" in m.get("content", ""))
+        self.assertIn("Command status: exit code 2", archived)
+        self.assertIn("ROOT CAUSE: missing rate table", archived)
+
+    def test_partial_archive_does_not_authorize_native_result_clipping(self):
+        full = "important diagnostic " * 100
+        messages = [
+            {"role": "user", "content": "Explain the error."},
+            {"role": "assistant", "tool_calls": [{"id": "partial", "function": {"name": "read_file", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "partial", "content": full},
+        ]
+        chunks = list(lo.observation_chunks("read_file", {"path": "A.txt"}, full, "partial"))
+        self.assertGreater(len(chunks), 1)
+        result = lo.wire_messages(messages, "Explain the error.", chunks[:1])
+        native = next(m for m in result if m.get("tool_call_id") == "partial")
+        self.assertEqual(native["content"], full)
+
     def test_drops_complete_older_native_rounds_over_budget(self):
         messages = [{"role": "user", "content": "question"}]
         observations = []
@@ -60,7 +115,7 @@ class Tests(unittest.TestCase):
                 {"role": "assistant", "content": "a" * size, "tool_calls": [{"id": index, "function": {"name": "bash", "arguments": "{}"}}]},
                 {"role": "tool", "tool_call_id": index, "content": f"output-{index}"},
             ])
-            observations.extend(lo.observation_chunks("bash", {"command": "cat A.txt"}, f"exit code 0\noutput-{index}", index))
+            observations.extend(lo.observation_chunks("bash", {"command": f"cat {index}.txt"}, f"exit code 0\noutput-{index}", index))
         result = lo.wire_messages(messages, "question", observations)
         retained = [m["tool_call_id"] for m in result if m.get("role") == "tool"]
         self.assertEqual(retained, ["new"])
