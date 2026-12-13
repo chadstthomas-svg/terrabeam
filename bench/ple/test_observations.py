@@ -19,6 +19,8 @@ class Tests(unittest.TestCase):
     def test_recent(self):
         archive = chunks("exit code 0\nvalve") + chunks("exit code 0\nvalve", "2")
         self.assertEqual(len(lo.wire_messages([], "task", archive)), 2)
+        self.assertEqual(lo.wire_messages([], "task", iter(archive)),
+                         lo.wire_messages([], "task", archive))
         tail = [{"role": "assistant", "tool_calls": [{"id": "2"}]},
                 {"role": "tool", "tool_call_id": "2", "content": "valve"}]
         self.assertEqual(lo.wire_messages(tail, "task", archive)[1:], tail)

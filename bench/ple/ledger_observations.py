@@ -94,6 +94,7 @@ def last_agent_rounds(messages, turns=3):
 
 
 def wire_messages(messages, instruction, observations: Iterable):
+    observations = list(observations)
     tail = last_agent_rounds(messages)
     recent_ids = {m.get("tool_call_id") for m in tail if m["role"] == "tool"}
     system = [messages[0]] if messages and messages[0]["role"] == "system" else []

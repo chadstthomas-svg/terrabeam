@@ -192,6 +192,19 @@ pub struct Ledger {
     sessions: Mutex<Vec<(String, Arc<Mutex<Sess>>)>>,
 }
 
+fn take_unique_units_by_text(
+    ranked: Vec<(f32, u64)>,
+    limit: usize,
+    mut unit_text: impl FnMut(u64) -> String,
+) -> Vec<(f32, u64)> {
+    let mut seen = HashSet::new();
+    ranked
+        .into_iter()
+        .filter(|&(_, unit)| seen.insert(unit_text(unit)))
+        .take(limit)
+        .collect()
+}
+
 /// The turns of a request the ledger indexes: user and assistant messages before the last user message (the question),
 /// as (role, message index, text). System and tool messages are left out.
 pub fn turns_borrowed<'a>(msgs: &'a [Value], last_user: usize) -> Vec<(Role, u32, Cow<'a, str>)> {
@@ -828,7 +841,9 @@ impl Ledger {
                 }
             }
             if focus.is_some() {
-                lanes.push(ranked.into_iter().take(k).collect::<Vec<_>>());
+                lanes.push(take_unique_units_by_text(ranked, k, |u| {
+                    s.unit_text(u, &doc_spans).trim().to_owned()
+                }));
                 continue;
             }
             for (x, u) in ranked.into_iter().take(per) {
@@ -842,8 +857,8 @@ impl Ledger {
             for rank in 0..k {
                 for lane in &lanes {
                     if let Some(&(_, u)) = lane.get(rank) {
-                        let body = s.text(&s.chunks[unit_chunk(u) as usize]);
-                        if seen.insert(body.trim()) {
+                        let unit_text = s.unit_text(u, &doc_spans).trim().to_owned();
+                        if seen.insert(unit_text) {
                             best.insert(u, 1.0 / seen.len() as f32);
                         }
                     }
@@ -1199,6 +1214,22 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn focused_lanes_deduplicate_unit_text_before_top_k() {
+        let first_sentence = unit(7, 1);
+        let second_sentence = unit(7, 2);
+        let selected = take_unique_units_by_text(
+            vec![(3.0, first_sentence), (2.0, first_sentence), (1.0, second_sentence)],
+            2,
+            |u| match unit_sent(u) {
+                1 => "the current valve rate is USD 9".to_owned(),
+                2 => "the pump quantity is 4 units".to_owned(),
+                _ => String::new(),
+            },
+        );
+        assert_eq!(selected, vec![(3.0, first_sentence), (1.0, second_sentence)]);
+    }
 
     #[test]
     fn tool_focus_reserves_slots_without_user_facts() {
