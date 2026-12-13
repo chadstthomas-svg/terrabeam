@@ -1,6 +1,6 @@
 import unittest
 
-from ple_evidence import ple_evidence_reconcile, tool_schema
+from ple_evidence import MAX_EVIDENCE_ROWS, ple_evidence_reconcile, tool_schema
 
 
 def claim(row_id, field, value, unit, source="doc-a", revision=0, precedence=0,
@@ -27,6 +27,10 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn("same row_id", row_properties["row_id"]["description"])
         self.assertIn("USD/<the identical token>", row_properties["unit"]["description"])
         self.assertIn("exception", row_properties["booked_amount"]["description"])
+        self.assertEqual(
+            schema["function"]["parameters"]["properties"]["rows"]["maxItems"],
+            MAX_EVIDENCE_ROWS,
+        )
         with self.assertRaises(ValueError):
             tool_schema("answer_question")
 
@@ -93,7 +97,8 @@ class EvidenceTests(unittest.TestCase):
             claim("x", "fixed_amount", "99", "USD", exception=True, booked_amount="81"),
         ]})
         self.assertFalse(inconsistent["ok"])
-        self.assertIn("conflicting booked_amount", inconsistent["pricing_errors"][0]["error"])
+        self.assertTrue(any("conflicting booked_amount" in error["error"]
+                            for error in inconsistent["pricing_errors"]))
 
     def test_decimal_pricing_and_fixed_amount(self):
         rows = [
@@ -166,6 +171,28 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(result["calculations"][0]["amount"], expected)
         self.assertEqual(result["calculations"][1]["amount"], expected)
 
+    def test_total_preserves_small_amounts_across_wide_scales(self):
+        wide = "9" * 79
+        tiny = "0." + "0" * 29 + "1"
+        result = ple_evidence_reconcile({"mode": "validate_pricing", "rows": [
+            claim("wide", "quantity", wide, "ea"),
+            claim("wide", "unit_price", wide, "USD/ea"),
+            claim("tiny", "quantity", tiny, "ea"),
+            claim("tiny", "unit_price", tiny, "USD/ea"),
+        ]})
+        expected = f"{(int(wide) ** 2)}." + "0" * 59 + "1"
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["calculations"][-1]["amount"], expected)
+
+    def test_exception_does_not_bypass_fixed_amount_pairing_rule(self):
+        result = ple_evidence_reconcile({"mode": "validate_pricing", "rows": [
+            claim("x", "fixed_amount", "10", "USD", exception=True),
+            claim("x", "quantity", "2", "ea", exception=True),
+        ]})
+        self.assertFalse(result["ok"])
+        self.assertIn("cannot be combined", result["pricing_errors"][0]["error"])
+        self.assertEqual(result["calculations"][0]["status"], "exception")
+
     def test_decimal_limits_do_not_inherit_caller_exponent_context(self):
         from decimal import localcontext
 
@@ -186,6 +213,14 @@ class EvidenceTests(unittest.TestCase):
         result = ple_evidence_reconcile({"mode": "validate_pricing", "rows": [row]})
         self.assertFalse(result["ok"])
         self.assertIn("decimal string", result["rejected"][0]["error"])
+
+    def test_row_limit_matches_schema(self):
+        rows = [claim(f"x-{i}", "note", "ok", "text") for i in range(MAX_EVIDENCE_ROWS)]
+        accepted = ple_evidence_reconcile({"mode": "track", "rows": rows})
+        rejected = ple_evidence_reconcile({"mode": "track", "rows": rows + [claim("overflow", "note", "x", "text")]})
+        self.assertTrue(accepted["ok"])
+        self.assertFalse(rejected["ok"])
+        self.assertIn(str(MAX_EVIDENCE_ROWS), rejected["error"])
 
 
 if __name__ == "__main__":

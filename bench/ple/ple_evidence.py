@@ -18,8 +18,10 @@ _ROW_REQUIRED = {
 _ROW_ALLOWED = _ROW_REQUIRED | {"booked_amount"}
 _MAX_DECIMAL_LENGTH = 80
 _MAX_DECIMAL_SCALE = 30
-_MAX_ROWS = 1000
-_CALC_PRECISION = 2 * _MAX_DECIMAL_LENGTH + len(str(_MAX_ROWS)) + 4
+MAX_EVIDENCE_ROWS = 100
+_CALC_PRECISION = (
+    2 * _MAX_DECIMAL_LENGTH + 2 * _MAX_DECIMAL_SCALE + len(str(MAX_EVIDENCE_ROWS)) + 4
+)
 
 
 def tool_schema(mode):
@@ -42,6 +44,7 @@ def tool_schema(mode):
                     "mode": {"type": "string", "enum": [mode]},
                     "rows": {
                         "type": "array",
+                        "maxItems": MAX_EVIDENCE_ROWS,
                         "items": {
                             "type": "object",
                             "additionalProperties": False,
@@ -89,12 +92,14 @@ def ple_evidence_reconcile(payload):
 
     Rows are grouped by ``(row_id, field)``. Non-fallback evidence takes
     precedence over fallback evidence, then greater explicit precedence,
-    greater revision, and finally a fixed claim over a non-fixed claim. A tie
+    and finally a fixed claim over a non-fixed claim. Revisions are resolved
+    only within each source and are not compared across sources. A tie
     between differing claims is reported as unresolved. Exact tied claims are
     corroborating; the lexically first source is selected for stable output.
 
     Pricing uses only selected, non-exception rows. A ``fixed_amount`` is a
-    complete line amount and is never multiplied. Otherwise a line requires
+    complete line amount and is never multiplied or combined with quantity or
+    unit price, including on exception rows. Otherwise a line requires
     quantity unit ``U`` and unit price ``USD/U`` with exact spelling; multiplication
     yields ``USD``. No unit conversions, rounding, taxes, or inferred values are
     applied. Any exception on a selected row flags and excludes its line.
@@ -106,8 +111,8 @@ def ple_evidence_reconcile(payload):
         return {"ok": False, "error": "mode must be track or validate_pricing"}
     if not isinstance(rows, list):
         return {"ok": False, "error": "rows must be an array"}
-    if len(rows) > _MAX_ROWS:
-        return {"ok": False, "error": f"rows must contain at most {_MAX_ROWS} items"}
+    if len(rows) > MAX_EVIDENCE_ROWS:
+        return {"ok": False, "error": f"rows must contain at most {MAX_EVIDENCE_ROWS} items"}
 
     accepted, rejected = [], []
     for index, row in enumerate(rows):
@@ -260,12 +265,15 @@ def _calculate(selected):
     calculations, errors = [], []
     total = Decimal(0)
     complete = True
-    # Every product can contain at most 160 significant digits, and summing
-    # 1000 non-negative products adds at most four. Avoid Decimal's default
-    # 28-digit context silently rounding otherwise valid inputs.
+    # Products can span up to 160 integer and 60 fractional digits. Summing
+    # 1000 non-negative products may add four integer digits. Keep enough
+    # precision to preserve that full range when scales differ across rows.
     with localcontext(Context(prec=_CALC_PRECISION, Emin=-200, Emax=200)):
         for row_id, fields in sorted(by_item.items()):
             evidence = [fields[key] for key in sorted(fields)]
+            if "fixed_amount" in fields and ("quantity" in fields or "unit_price" in fields):
+                errors.append({"row_id": row_id, "error": "fixed_amount cannot be combined with quantity or unit_price"})
+                complete = False
             if any(row["exception"] for row in evidence):
                 booked_values = {row["booked_amount"] for row in evidence if row.get("booked_amount") is not None}
                 if len(booked_values) > 1:
@@ -275,10 +283,6 @@ def _calculate(selected):
                                      "booked_amount": booked})
                 continue
             if "fixed_amount" in fields:
-                if "quantity" in fields or "unit_price" in fields:
-                    errors.append({"row_id": row_id, "error": "fixed_amount cannot be combined with quantity or unit_price"})
-                    complete = False
-                    continue
                 amount = Decimal(fields["fixed_amount"]["value"])
                 calculations.append({"row_id": row_id, "status": "fixed", "amount": _decimal_text(amount), "unit": "USD"})
             elif "quantity" in fields and "unit_price" in fields:
