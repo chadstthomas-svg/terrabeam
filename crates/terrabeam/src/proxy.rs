@@ -134,15 +134,59 @@ fn normalize_tool_output(name: &str, result: &Value) -> String {
 }
 
 fn enriched_question(text: &str) -> Option<&str> {
-    if text.starts_with(inject::V1_HEAD) {
-        return text.rsplit_once("\n\nQuestion: ").map(|(_, q)| q.trim());
+    let start = inject::block_start(text).or_else(|| {
+        (text.starts_with(inject::V1_HEAD)
+            || text.starts_with("Sources retrieved from Rig's knowledge tables for the message below."))
+        .then_some(0)
+    })?;
+    let block = &text[start..];
+    if block.starts_with(inject::V1_HEAD) {
+        let tail = ["\n\nQuestion: ", "\n\nAssignment: "]
+            .iter()
+            .filter_map(|marker| block.rfind(marker).map(|i| (i, marker.len())))
+            .max_by_key(|(i, _)| *i)?;
+        return Some(block[tail.0 + tail.1..].trim());
     }
-    if let Some(end) = text.rfind("</source>") {
-        return text[end + "</source>".len()..]
-            .strip_prefix("\n\n")
-            .map(str::trim);
+    if block.starts_with("Sources retrieved from Rig's knowledge tables for the message below.") {
+        let mut question = if let Some(end) = block.rfind("</source>") {
+            block[end + "</source>".len()..].strip_prefix("\n\n")?
+        } else {
+            block.rsplit_once("\n\n")?.1
+        };
+        if let Some(rest) = question.strip_prefix(TOOL_SOURCES_WARNING) {
+            question = rest.strip_prefix("\n\n")?;
+        }
+        return Some(question.trim());
     }
     None
+}
+
+fn compose_retrieval(
+    format: inject::Format,
+    original: &str,
+    question: &str,
+    srcs: &[inject::Src<'_>],
+    nonce: &str,
+    tail: &str,
+    focused: bool,
+) -> String {
+    let question = question_with_tool_warning(format, question, focused);
+    let (start, _) = inject::question_of(original);
+    if start == 0 {
+        return inject::compose_with(format, &question, srcs, nonce, tail);
+    }
+    let body = &original[..start];
+    let separator = if body.ends_with("\n\n") {
+        ""
+    } else if body.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    format!(
+        "{body}{separator}{}",
+        inject::render_with(format, &question, srcs, nonce, tail)
+    )
 }
 
 fn archive_revision_labels(header: &str) -> Option<(String, String)> {
@@ -1104,12 +1148,12 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
                 // the conversation's own excerpts (no library passage, no memory note) get the conversation tail when configured
                 let conv_only = srcs.iter().all(|s| s.table == "conversation");
                 let tail = injection_tail(tool_focus.is_some(), conv_only, px.ledger.as_ref().map(|l| l.cfg.tail));
-                let question = question_with_tool_warning(px.format, &q, tool_focus.is_some());
                 turn_text = Some(if already_enriched {
+                    let question = question_with_tool_warning(px.format, &q, tool_focus.is_some());
                     let appended = inject::render_with(px.format, &question, &srcs, &inject::new_nonce(), tail);
                     format!("{text}\n\n{appended}")
                 } else {
-                    inject::compose_with(px.format, &question, &srcs, &inject::new_nonce(), tail)
+                    compose_retrieval(px.format, &text, &q, &srcs, &inject::new_nonce(), tail, tool_focus.is_some())
                 });
                 sources = hits.iter().map(|h| format!("{}:{}", h.table, h.pid)).collect();
             }
@@ -1663,10 +1707,77 @@ mod tests {
     #[test]
     fn enriched_question_is_recovered_for_opted_in_archive_recall() {
         let prior = [inject::Src { table: "memory", title: "prior", text: "Existing retrieved note" }];
-        let existing = inject::compose_with(inject::Format::Tablinum, "Which quantity is stated?", &prior, "prior", inject::V1_TAIL);
+        let existing = inject::compose_with(inject::Format::Tablinum, "Which quantity is stated?", &prior, "prior", TOOL_FOCUS_TAIL);
         assert_eq!(enriched_question(&existing), Some("Which quantity is stated?"));
-        let sources = inject::render_with(inject::Format::Sources, "Which quantity is stated?", &prior, "prior", inject::V1_TAIL);
+        let sources = inject::render_with(
+            inject::Format::Sources,
+            &question_with_tool_warning(inject::Format::Sources, "Which quantity is stated?", true),
+            &prior,
+            "prior",
+            TOOL_FOCUS_TAIL,
+        );
         assert_eq!(enriched_question(&sources), Some("Which quantity is stated?"));
+        let empty_sources = inject::render_with(
+            inject::Format::Sources,
+            &question_with_tool_warning(inject::Format::Sources, "Which quantity is stated?", true),
+            &[],
+            "prior",
+            TOOL_FOCUS_TAIL,
+        );
+        assert_eq!(enriched_question(&empty_sources), Some("Which quantity is stated?"));
+    }
+
+    #[test]
+    fn enriched_question_is_found_in_blocks_appended_after_long_documents() {
+        let prior = [inject::Src { table: "memory", title: "prior", text: "Existing retrieved note" }];
+        let document = format!("{}\n\nWhat is the stated quantity?", "contract term ".repeat(1_500));
+        let question = inject::question_of(&document).1;
+        for format in [inject::Format::Tablinum, inject::Format::Sources] {
+            let injected = compose_retrieval(
+                format,
+                &document,
+                question,
+                &prior,
+                "long-prior",
+                TOOL_FOCUS_TAIL,
+                true,
+            );
+            assert!(injected.starts_with(&document[..document.len() - question.len()]), "document prefix remains intact");
+            assert_eq!(enriched_question(&injected), Some("What is the stated quantity?"));
+        }
+    }
+
+    #[test]
+    fn retrieval_composition_keeps_long_document_prefix_for_focused_and_ordinary_turns() {
+        let document_prefix = "Contract body.\n".repeat(1_300);
+        let original = format!("{document_prefix}\nWhat is the rate?");
+        let question = inject::question_of(&original).1;
+        let refs = [inject::Src { table: "conversation", title: "", text: "Rate: USD 9" }];
+        let ordinary = compose_retrieval(
+            inject::Format::Tablinum,
+            &original,
+            question,
+            &refs,
+            "ordinary",
+            inject::V1_TAIL,
+            false,
+        );
+        assert!(ordinary.starts_with(&document_prefix));
+        assert!(ordinary.contains("Question: What is the rate?"));
+        assert!(!ordinary.contains(TOOL_SOURCES_WARNING));
+
+        let focused = compose_retrieval(
+            inject::Format::Sources,
+            &original,
+            question,
+            &refs,
+            "focused",
+            TOOL_FOCUS_TAIL,
+            true,
+        );
+        assert!(focused.starts_with(&document_prefix));
+        assert!(focused.contains(TOOL_SOURCES_WARNING));
+        assert!(focused.ends_with("What is the rate?"));
     }
 
     #[test]
