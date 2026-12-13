@@ -195,7 +195,7 @@ def bounded_agent_rounds(messages, turns=3, archived_call_ids=None):
 
 
 def _retain_incomplete_archived_calls(tail, archived_call_ids):
-    """Keep native protocol only for calls whose complete archive is missing."""
+    """Keep native protocol for incomplete calls and all calls after the query."""
     retained = []
     live_call_ids = set()
     for message in tail:
@@ -228,17 +228,20 @@ def wire_messages(messages, instruction, observations: Iterable):
         call_id for call_id, (expected, ordinals) in archive_parts.items()
         if expected > 0 and ordinals == set(range(expected))
     }
-    tail, overflow_ids = bounded_agent_rounds(messages, archived_call_ids=archived_call_ids)
-    tail = _retain_incomplete_archived_calls(tail, archived_call_ids)
-    recent_ids = {m.get("tool_call_id") for m in tail
-                  if m["role"] == "tool" and m.get("tool_call_id") not in overflow_ids}
     latest_user_index = max((i for i, msg in enumerate(messages) if msg["role"] == "user"), default=-1)
     call_positions = {}
+    historical_call_ids = set()
     for message_index, message in enumerate(messages):
         if message["role"] == "assistant":
             for call_index, call in enumerate(message.get("tool_calls") or []):
                 if call.get("id") is not None:
                     call_positions[call["id"]] = (message_index, call_index)
+                    if message_index < latest_user_index:
+                        historical_call_ids.add(call["id"])
+    tail, overflow_ids = bounded_agent_rounds(messages, archived_call_ids=archived_call_ids)
+    tail = _retain_incomplete_archived_calls(tail, archived_call_ids & historical_call_ids)
+    recent_ids = {m.get("tool_call_id") for m in tail
+                  if m["role"] == "tool" and m.get("tool_call_id") not in overflow_ids}
     system = [messages[0]] if messages and messages[0]["role"] == "system" else []
     latest_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), instruction)
     query = instruction
@@ -300,20 +303,32 @@ def wire_messages(messages, instruction, observations: Iterable):
     fallback = len(messages)
     for serial, (index, call_id, message, ordinal) in enumerate(archived_entries):
         position = call_positions.get(call_id, (fallback + index, 0))
-        item = ((position[0], position[1], 1, ordinal, serial), message)
-        (prior_items if position[0] < latest_user_index or call_id not in call_positions else current_items).append(item)
-    for serial, message in enumerate(tail):
-        if message["role"] == "assistant":
-            ids = [call.get("id") for call in message.get("tool_calls") or []]
-            positions = [call_positions[cid] for cid in ids if cid in call_positions]
-            position = min(positions) if positions else (fallback + serial, 0)
-            phase = 0
-        else:
-            call_id = message.get("tool_call_id")
-            position = call_positions.get(call_id, (fallback + serial, 0))
-            phase = 2
-        item = ((position[0], position[1], phase, serial, serial), message)
+        item = ((position[0], position[1], 1, ordinal, serial), [message])
+        prior_items.append(item)
+    native_round = []
+    round_serial = 0
+
+    def append_native_round():
+        nonlocal native_round, round_serial
+        if not native_round:
+            return
+        assistant = native_round[0]
+        ids = [call.get("id") for call in assistant.get("tool_calls") or []]
+        positions = [call_positions[cid] for cid in ids if cid in call_positions]
+        position = min(positions) if positions else (fallback + round_serial, 0)
+        item = ((position[0], position[1], 0, round_serial, 0), native_round)
         (prior_items if position[0] < latest_user_index else current_items).append(item)
-    prior = [message for _, message in sorted(prior_items, key=lambda item: item[0])]
-    current = [message for _, message in sorted(current_items, key=lambda item: item[0])]
+        native_round = []
+        round_serial += 1
+
+    for message in tail:
+        if message["role"] == "assistant":
+            append_native_round()
+            native_round = [message]
+        elif native_round:
+            native_round.append(message)
+    append_native_round()
+
+    prior = [message for _, group in sorted(prior_items, key=lambda item: item[0]) for message in group]
+    current = [message for _, group in sorted(current_items, key=lambda item: item[0]) for message in group]
     return [*system, *prior, {"role": "user", "content": query}, *current]

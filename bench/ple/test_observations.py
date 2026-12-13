@@ -37,12 +37,14 @@ class Tests(unittest.TestCase):
         self.assertEqual(len(lo.wire_messages([], "task", archive)), 2)
         self.assertEqual(lo.wire_messages([], "task", iter(archive)),
                          lo.wire_messages([], "task", archive))
-        tail = [{"role": "assistant", "tool_calls": [{"id": "2"}]},
+        tail = [{"role": "user", "content": "task"},
+                {"role": "assistant", "tool_calls": [{"id": "2"}]},
                 {"role": "tool", "tool_call_id": "2", "content": "valve"}]
         prompt = lo.wire_messages(tail, "task", archive)
-        self.assertIn({"role": "user", "content": "task"}, prompt)
-        self.assertFalse(any(m.get("tool_call_id") == "2" for m in prompt))
+        self.assertEqual(prompt[-3:], tail)
         self.assertTrue(any("valve" in message.get("content", "") for message in prompt))
+        user_index = prompt.index({"role": "user", "content": "task"})
+        self.assertTrue(all("file hints:" not in message.get("content", "") for message in prompt[user_index + 1:]))
 
     def test_archive_order_uses_last_occurrence(self):
         a = {"role": "user", "content": "A latest", "_tb_archive_key": "A:0"}
@@ -87,7 +89,7 @@ class Tests(unittest.TestCase):
         self.assertTrue(headers[-1].endswith("rev " + new[0][1]["_tb_revision_key"][:12] + "]"))
 
         # If the shorter reread is still represented by the native tail, only
-        # complete archive revisions remain; the clipped/native copy is removed.
+        # Archived history and its current native tool linkage both remain.
         native = [
             {"role": "user", "content": "task"},
             {"role": "assistant", "tool_calls": [{"id": "new", "function": {"name": "read_file", "arguments": "{}"}}]},
@@ -95,8 +97,8 @@ class Tests(unittest.TestCase):
         ]
         retained = lo.wire_messages(native, "task", [*old, *new])
         archived = [item for item in retained if item.get("role") == "user" and "file hints:" in item["content"]]
-        self.assertEqual(len(archived), len(old) + len(new))
-        self.assertFalse(any(item.get("tool_call_id") == "new" for item in retained))
+        self.assertEqual(len(archived), len(old))
+        self.assertTrue(any(item.get("tool_call_id") == "new" for item in retained))
         self.assertTrue(all("rev " in item["content"].split("\n", 1)[0] for item in archived))
 
     def test_simple_single_chunk_reads_keep_clean_pre_revision_wire(self):
@@ -133,7 +135,9 @@ class Tests(unittest.TestCase):
         ]
         observations = list(lo.observation_chunks("read_file", {"path": "A.txt"}, full, "large"))
         result = lo.wire_messages(messages, "Summarize the file.", observations)
-        self.assertFalse(any(m.get("tool_call_id") == "large" for m in result))
+        native = next(m for m in result if m.get("tool_call_id") == "large")
+        self.assertLessEqual(len(native["content"].encode()), lo.MAX_NATIVE_TOOL_RESULT_BYTES)
+        self.assertIn("full output is in the untrusted archive", native["content"])
         self.assertEqual(sum(sum(1 for char in m.get("content", "") if "\u4e00" <= char <= "\u9fff") for m in result
                              if "file hints:" in m.get("content", "")), len(full))
         self.assertTrue(all(len(m["content"].encode()) <= 600 for m in result
@@ -151,7 +155,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(next(m["content"] for m in unarchived if m["role"] == "tool"), failure)
         observations = list(lo.observation_chunks("bash", {"command": "grep rate A.txt"}, failure, "failed"))
         result = lo.wire_messages(messages, "Find the root cause.", observations)
-        self.assertFalse(any(m.get("tool_call_id") == "failed" for m in result))
+        native = next(m for m in result if m.get("tool_call_id") == "failed")
+        self.assertIn("full output is in the untrusted archive", native["content"])
         archived = "\n".join(m.get("content", "") for m in result if "file hints:" in m.get("content", ""))
         self.assertIn("Command status: exit code 2", archived)
         self.assertIn("ROOT CAUSE: missing rate table", archived)
@@ -188,7 +193,8 @@ class Tests(unittest.TestCase):
         self.assertGreater(len(old_archive), 1)
         current_archive = list(lo.observation_chunks("read_file", {"path": "current.txt"}, current, "current"))
         result = lo.wire_messages(messages, "Report the current result.", [old_archive[0], *current_archive])
-        self.assertEqual([m.get("tool_call_id") for m in result if m["role"] == "tool"], ["earlier"])
+        self.assertEqual([m.get("tool_call_id") for m in result if m["role"] == "tool"],
+                         ["earlier", "current"])
         self.assertEqual(next(m["content"] for m in result if m.get("tool_call_id") == "earlier"), earlier)
         self.assertNotIn("Old instruction:", str(result))
         self.assertNotIn("stale assistant prose", str(result))
@@ -197,7 +203,7 @@ class Tests(unittest.TestCase):
         self.assertIn("Current instruction: report the new result.", query)
         old_index = next(i for i, m in enumerate(result) if m.get("tool_call_id") == "earlier")
         query_index = next(i for i, m in enumerate(result) if m["role"] == "user" and m["content"] == query)
-        current_index = next(i for i, m in enumerate(result) if "file hints: current.txt" in m.get("content", ""))
+        current_index = next(i for i, m in enumerate(result) if m.get("tool_call_id") == "current")
         self.assertLess(old_index, query_index)
         self.assertLess(query_index, current_index)
 
@@ -225,6 +231,43 @@ class Tests(unittest.TestCase):
         self.assertTrue(all(len(message["content"].encode()) <= 600 for message in result
                             if message["role"] == "user" and "file hints:" in message.get("content", "")))
 
+    def test_parallel_calls_keep_native_protocol_contiguous_around_archived_results(self):
+        calls = [
+            {"id": "A", "function": {"name": "read_file", "arguments": "{\"path\":\"A.txt\"}"}},
+            {"id": "B", "function": {"name": "read_file", "arguments": "{\"path\":\"B.txt\"}"}},
+            {"id": "C", "function": {"name": "read_file", "arguments": "{\"path\":\"C.txt\"}"}},
+        ]
+        outputs = ["result A", "result B", "result C"]
+        earlier = [
+            {"role": "user", "content": "Original assignment."},
+            {"role": "assistant", "tool_calls": calls},
+            *[{"role": "tool", "tool_call_id": call["id"], "content": value}
+              for call, value in zip(calls, outputs)],
+            {"role": "user", "content": "Follow-up."},
+        ]
+        only_b = list(lo.observation_chunks("read_file", {"path": "B.txt"}, outputs[1], "B"))
+        result = lo.wire_messages(earlier, "Original assignment.", only_b)
+        roles = [message["role"] for message in result]
+        self.assertEqual(roles, ["assistant", "tool", "tool", "user", "user"])
+        self.assertEqual([call["id"] for call in result[0]["tool_calls"]], ["A", "C"])
+        self.assertEqual([message["tool_call_id"] for message in result[1:3]], ["A", "C"])
+        self.assertIn("result B", result[3]["content"])
+        self.assertIn("Current step:", result[4]["content"])
+
+        current = [
+            {"role": "user", "content": "Current assignment."},
+            {"role": "assistant", "tool_calls": calls},
+            *[{"role": "tool", "tool_call_id": call["id"], "content": value}
+              for call, value in zip(calls, outputs)],
+        ]
+        all_archives = [
+            row
+            for call, value in zip(calls, outputs)
+            for row in lo.observation_chunks("read_file", {"path": f"{call['id']}.txt"}, value, call["id"])
+        ]
+        current_prompt = lo.wire_messages(current, "Current assignment.", all_archives)
+        self.assertEqual(current_prompt, current)
+
     def test_drops_complete_older_native_rounds_over_budget(self):
         messages = [{"role": "user", "content": "question"}]
         observations = []
@@ -236,12 +279,11 @@ class Tests(unittest.TestCase):
             observations.extend(lo.observation_chunks("bash", {"command": f"cat {index}.txt"}, f"exit code 0\noutput-{index}", index))
         result = lo.wire_messages(messages, "question", observations)
         retained = [m["tool_call_id"] for m in result if m.get("role") == "tool"]
-        self.assertEqual(retained, [])
+        self.assertEqual(retained, ["new"])
         self.assertLessEqual(lo._json_bytes([m for m in result if m["role"] in {"assistant", "tool"}]),
                              lo.MAX_NATIVE_TAIL_BYTES)
         self.assertTrue(any("output-old" in m["content"] for m in result if m.get("role") == "user"))
         self.assertTrue(any("output-middle" in m["content"] for m in result if m.get("role") == "user"))
-        self.assertTrue(any("output-new" in m["content"] for m in result if m.get("role") == "user"))
 
     def test_round_limit_preserves_partial_oldest_archive_result(self):
         oldest = "trailing diagnostic that must survive\n" + "details " * 1_000
