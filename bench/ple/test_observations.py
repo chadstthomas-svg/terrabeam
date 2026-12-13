@@ -32,6 +32,21 @@ class Tests(unittest.TestCase):
         text = "\n".join(message["content"] for _, message in rows)
         self.assertIn("\n  group:\n\n    price: USD 9\ncode    stays    spaced", text)
 
+    def test_archive_preserves_exact_line_terminators_through_wire(self):
+        for body in ("A" * 496 + "\nB", "A" * 497 + "B", "first\r\nsecond\n", "ends with newline\n"):
+            records = list(lo.observation_chunks("read_file", {"path": "A.txt"}, body, "wire"))
+            wire = lo.wire_messages([], "task", records)
+            serialized_body = "".join(message["content"].split("\n", 1)[1] for message in wire[:-1])
+            self.assertEqual(serialized_body, body)
+            self.assertTrue(all(len(message["content"].encode()) <= 600 for message in wire[:-1]))
+
+    def test_bash_stdout_is_not_misread_as_status(self):
+        for stdout in ("valve,2,USD 9", "exit code unknown\nvalve,2,USD 9"):
+            record = chunks(stdout)[0][1]["content"].split("\n", 1)[1]
+            self.assertEqual(record, stdout)
+        status = chunks("exit code 2\nvalve,2,USD 9")[0][1]["content"].split("\n", 1)[1]
+        self.assertEqual(status, "Command status: exit code 2\nvalve,2,USD 9")
+
     def test_recent(self):
         archive = chunks("exit code 0\nvalve") + chunks("exit code 0\nvalve", "2")
         self.assertEqual(len(lo.wire_messages([], "task", archive)), 2)
@@ -58,7 +73,7 @@ class Tests(unittest.TestCase):
         b = list(lo.observation_chunks("bash", {"command": "cat B.txt"}, "exit code 0\nB row", "b"))
         a2 = chunks("exit code 0\n" + "A row\n" * 3, "a2")
         result = lo.wire_messages([], "task", [*a1, *b, *a2])
-        self.assertEqual([m["content"].split("\n", 1)[1] for m in result[:-1]], ["B row", "A row\nA row\nA row"])
+        self.assertEqual([m["content"].split("\n", 1)[1] for m in result[:-1]], ["B row", "A row\nA row\nA row\n"])
 
         old = list(lo.observation_chunks("bash", {"command": "cat A.txt"}, "exit code 0\nA version 1", "old"))
         other = list(lo.observation_chunks("bash", {"command": "cat B.txt"}, "exit code 0\nB version", "other"))

@@ -51,10 +51,10 @@ def observation_chunks(tool_name, args, result, call_id):
     result = str(result)
     if tool_name == "bash":
         status, separator, body = result.partition("\n")
-        if status != "exit code 0":
-            result = f"Command status: {status}\n{body}" if separator else f"Command status: {status}; no output"
-        else:
-            result = body if separator else ""
+        # Only the harness's explicit status line is metadata. Raw stdout can
+        # legitimately begin with arbitrary comma separated or prose content.
+        if separator and re.fullmatch(r"exit code -?\d+", status):
+            result = body if status == "exit code 0" else f"Command status: {status}\n{body}"
     if result.strip() in {"", "(no output)"}:
         result = "(no output)"
     files = list(dict.fromkeys(FILE.findall(str(args.get("path") or args.get("command", "")))))[:3]
@@ -70,16 +70,35 @@ def observation_chunks(tool_name, args, result, call_id):
     limit = 600 - len(header_template.encode())
     buf = None
     chunks = []
-    for raw in result.splitlines():
-        row = raw
-        if buf is not None and len((buf + "\n" + row).encode()) > limit:
+    def split_utf8(text, byte_limit):
+        """Split without changing any bytes, including line endings."""
+        part = ""
+        size = 0
+        for char in text:
+            n = len(char.encode())
+            if size + n > byte_limit and part:
+                yield part
+                part, size = "", 0
+            part += char
+            size += n
+        if part:
+            yield part
+
+    # keepends is essential: each archive unit is serialized as its own user
+    # message, so dropping the newline at a chunk boundary changes the source.
+    for row in result.splitlines(keepends=True):
+        if buf is not None and len((buf + row).encode()) > limit:
             chunks.append(buf)
             buf = None
-        while len(row[:limit + 1].encode()) > limit:
-            end = len(row[:limit].encode()[:limit].decode(errors="ignore"))
-            chunks.append(row[:end])
-            row = row[end:]
-        buf = row if buf is None else buf + "\n" + row
+        if len(row.encode()) > limit:
+            if buf is not None:
+                chunks.append(buf)
+                buf = None
+            pieces = list(split_utf8(row, limit))
+            chunks.extend(pieces[:-1])
+            row = pieces[-1] if pieces else ""
+        if row:
+            buf = row if buf is None else buf + row
     if buf is not None:
         chunks.append(buf)
     for ordinal, content in enumerate(chunks):

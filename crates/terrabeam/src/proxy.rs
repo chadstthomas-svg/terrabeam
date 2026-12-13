@@ -115,12 +115,13 @@ fn normalize_tool_output(name: &str, result: &Value) -> String {
     let text = history::text_of(result);
     let body = if name == "bash" {
         let (status, body) = text.split_once('\n').unwrap_or((&text, ""));
-        if status == "exit code 0" {
-            body.to_string()
-        } else if text.contains('\n') {
-            format!("Command status: {status}\n{body}")
+        if text.contains('\n') && status.strip_prefix("exit code ").is_some_and(|n| {
+            !n.is_empty() && n.parse::<i32>().is_ok()
+        }) {
+            if status == "exit code 0" { body.to_string() }
+            else { format!("Command status: {status}\n{body}") }
         } else {
-            format!("Command status: {status}; no output")
+            text
         }
     } else {
         text
@@ -130,6 +131,18 @@ fn normalize_tool_output(name: &str, result: &Value) -> String {
     } else {
         body
     }
+}
+
+fn enriched_question(text: &str) -> Option<&str> {
+    if text.starts_with(inject::V1_HEAD) {
+        return text.rsplit_once("\n\nQuestion: ").map(|(_, q)| q.trim());
+    }
+    if let Some(end) = text.rfind("</source>") {
+        return text[end + "</source>".len()..]
+            .strip_prefix("\n\n")
+            .map(str::trim);
+    }
+    None
 }
 
 fn archive_revision_labels(header: &str) -> Option<(String, String)> {
@@ -802,6 +815,8 @@ pub struct Fin {
     pub mem_on: bool,
     /// the library is on for this request (search_library answers "off" otherwise)
     pub lib_on: bool,
+    /// Scoped ledger focus for tool observation retrieval, if explicitly opted in.
+    pub tool_focus: Option<Vec<String>>,
     /// the last user turn as the client sent it (the answer is stored in history under it)
     pub prev_user: String,
     /// the request as the client sent it (Null unless recording)
@@ -928,8 +943,24 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
     let mem_on = px.mem.mode != memory::Mode::Off && !is_off(&mflag, &mh);
     let lib_on = px.eg.is_some() && !is_off(&flag, &eh);
     let last = v["messages"].as_array().and_then(|m| inject::last_user(m));
+    // An already enriched user turn suppresses last_user() by design. In the
+    // opt-in observation path, recover its question and append newly retrieved
+    // archive evidence after the existing injection instead of losing it.
+    let enriched_last = if tool_focus.is_some() && last.is_none() {
+        v["messages"].as_array().and_then(|messages| {
+            let i = messages.iter().rposition(|m| m["role"] == "user")?;
+            let text = history::text_of(&messages[i]);
+            let question = enriched_question(&text)?.to_string();
+            Some((i, text, question))
+        })
+    } else { None };
+    let (recall_last, already_enriched) = if let Some((i, text)) = last.clone() {
+        (Some((i, text.clone(), inject::question_of(&text).1.to_string())), false)
+    } else if let Some((i, text, q)) = enriched_last {
+        (Some((i, text, q)), true)
+    } else { (None, false) };
     // the question: a short turn, or the tail of a long one (a pasted document + its question); no query sees the document
-    let question = last.as_ref().map(|(_, t)| inject::question_of(t).1.to_string());
+    let question = recall_last.as_ref().map(|(_, _, q)| q.clone());
     let tool_archive_candidate = complete_tool_archive(&v, tool_focus.as_deref());
     let sticky_has_injections = px
         .sticky
@@ -964,7 +995,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
     let mut pre_evidence = beamstore::verify::TurnEvidence::default();
     let mut prefetch_ms = 0u64;
     let mut prefetch_injected = false;
-    if let (Some((i, text)), Some(q)) = (last, question.clone()) {
+    if let (Some((i, text, q)), Some(_)) = (recall_last, question.clone()) {
         // the ledger: excerpts of this conversation that answer the question (indexed once, incrementally)
         let mut conv: Vec<String> = vec![];
         if let (Some(lg), true) = (px.ledger.clone(), ledger_on) {
@@ -1021,7 +1052,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         if !notes.is_empty() {
             extra.push(("x-terrabeam-memory", notes.len().to_string()));
         }
-        let mut hits = match (&px.eg, lib_on) {
+        let mut hits = match (&px.eg, lib_on && !already_enriched) {
             (Some(eg), true) => retrieve(&px, eg.clone(), q.clone(), px.k).await.unwrap_or_default(),
             _ => vec![],
         };
@@ -1073,8 +1104,13 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
                 // the conversation's own excerpts (no library passage, no memory note) get the conversation tail when configured
                 let conv_only = srcs.iter().all(|s| s.table == "conversation");
                 let tail = injection_tail(tool_focus.is_some(), conv_only, px.ledger.as_ref().map(|l| l.cfg.tail));
-                let question = question_with_tool_warning(px.format, &text, tool_focus.is_some());
-                turn_text = Some(inject::compose_with(px.format, &question, &srcs, &inject::new_nonce(), tail));
+                let question = question_with_tool_warning(px.format, &q, tool_focus.is_some());
+                turn_text = Some(if already_enriched {
+                    let appended = inject::render_with(px.format, &question, &srcs, &inject::new_nonce(), tail);
+                    format!("{text}\n\n{appended}")
+                } else {
+                    inject::compose_with(px.format, &question, &srcs, &inject::new_nonce(), tail)
+                });
                 sources = hits.iter().map(|h| format!("{}:{}", h.table, h.pid)).collect();
             }
             // 0-Turn Speculative Pre-Execution Hook (Typed RAG v2)
@@ -1171,7 +1207,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         None => None,
     };
     let fin = Fin {
-        px: px.clone(), user, session, remember: if mem_on { question } else { None }, mem_on, lib_on, prev_user, request,
+        px: px.clone(), user, session, remember: if mem_on { question } else { None }, mem_on, lib_on, tool_focus, prev_user, request,
         sent: if px.recorder.is_some() { v["messages"].as_array().cloned().unwrap_or_default() } else { vec![] },
         tools: v.get("tools").cloned(), sources, hidden: vec![], steps: 1, t0, kv_save,
         tdp_on, tdp_fmt, verify_on, req_id, verified_status: "none".into(),
@@ -1352,6 +1388,7 @@ async fn run_calls(
         k: px.k,
         mem_on: fin.mem_on,
         ledger: px.ledger.as_deref(),
+        tool_focus: fin.tool_focus.as_deref(),
         scope: &scope,
         msgs,
         beamstore: if fin.tdp_on { px.beamstore.clone() } else { None },
@@ -1613,6 +1650,23 @@ mod tests {
                 {"role":"user", "content":"Prepare the reconciliation."}
             ]
         })
+    }
+
+    #[test]
+    fn bash_stdout_is_only_status_when_it_has_a_valid_status_prefix() {
+        assert_eq!(normalize_tool_output("bash", &json!({"content":"valve,2,USD 9"})), "valve,2,USD 9");
+        assert_eq!(normalize_tool_output("bash", &json!({"content":"exit code unknown\nvalve,2,USD 9"})), "exit code unknown\nvalve,2,USD 9");
+        assert_eq!(normalize_tool_output("bash", &json!({"content":"exit code 0\nvalve,2,USD 9"})), "valve,2,USD 9");
+        assert_eq!(normalize_tool_output("bash", &json!({"content":"exit code 2\nvalve,2,USD 9"})), "Command status: exit code 2\nvalve,2,USD 9");
+    }
+
+    #[test]
+    fn enriched_question_is_recovered_for_opted_in_archive_recall() {
+        let prior = [inject::Src { table: "memory", title: "prior", text: "Existing retrieved note" }];
+        let existing = inject::compose_with(inject::Format::Tablinum, "Which quantity is stated?", &prior, "prior", inject::V1_TAIL);
+        assert_eq!(enriched_question(&existing), Some("Which quantity is stated?"));
+        let sources = inject::render_with(inject::Format::Sources, "Which quantity is stated?", &prior, "prior", inject::V1_TAIL);
+        assert_eq!(enriched_question(&sources), Some("Which quantity is stated?"));
     }
 
     #[test]
@@ -1970,6 +2024,38 @@ mod tests {
             upstream.get("ledger_tool_focus").is_none(),
             "routing metadata is private"
         );
+
+        // An already enriched turn bypasses `last_user` intentionally. When a
+        // large output cap rejects pass-through, scoped retrieval still adds
+        // archive evidence while preserving the existing injection.
+        let mut enriched = small_tool_request();
+        enriched["max_tokens"] = json!(6_000);
+        let original = inject::compose_with(
+            inject::Format::Tablinum,
+            "What quantity is stated for Item A?",
+            &[inject::Src { table: "memory", title: "prior", text: "Existing retrieved note" }],
+            "existing",
+            inject::V1_TAIL,
+        );
+        *enriched["messages"].as_array_mut().unwrap().last_mut().unwrap() = json!({"role":"user", "content":original});
+        let enriched_response = reqwest::Client::new()
+            .post(format!("http://{proxy_addr}/v1/chat/completions"))
+            .header("x-ledger", "on")
+            .header("x-ledger-window", "0")
+            .header("x-session-id", "enriched-regression")
+            .json(&enriched)
+            .send()
+            .await
+            .unwrap();
+        assert!(enriched_response.status().is_success());
+        let ledger_header = enriched_response.headers().get("x-terrabeam-ledger").unwrap().to_str().unwrap();
+        assert!(!ledger_header.starts_with("pass-through=on;"), "large output cap forces regular retrieval");
+        enriched_response.bytes().await.unwrap();
+        let enriched_upstream = seen.lock().unwrap().clone().unwrap();
+        let enriched_prompt = enriched_upstream["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        assert!(enriched_prompt.contains("Existing retrieved note"));
+        assert!(enriched_prompt.contains("Item A quantity 2"), "scoped archive evidence is appended");
+        assert!(enriched_prompt.matches(inject::V1_HEAD).count() >= 2, "the prior injection is retained");
 
         // A tool result from the turn before the follow-up must survive the
         // zero-window path even though the Python adapter keeps it native.

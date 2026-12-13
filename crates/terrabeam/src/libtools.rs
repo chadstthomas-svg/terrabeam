@@ -170,6 +170,8 @@ pub struct Ctx<'a> {
     pub ledger: Option<&'a ledger::Ledger>,
     pub scope: &'a str,
     pub msgs: &'a [Value],
+    /// When present, recall only this request's focused tool observation archive.
+    pub tool_focus: Option<&'a [String]>,
     /// BeamStore TDP backend (optional)
     pub beamstore: Option<Arc<beamstore::BeamStore>>,
     pub tdp_fmt: beamstore::frame::WireFormat,
@@ -218,11 +220,22 @@ pub async fn exec(name: &str, args: &Value, c: &Ctx<'_>) -> (String, bool, Vec<S
             let Some(lg) = c.ledger else { return ("the conversation ledger is off".into(), true, vec![]) };
             let k = args["k"].as_u64().map(|k| k.clamp(1, 12) as usize).unwrap_or(lg.cfg.k);
             let r = tokio::task::block_in_place(|| {
-                let (t, n) = ledger::conversation_of(c.msgs);
-                let tr: Vec<(ledger::Role, u32, &str)> = t.iter().map(|(r, j, s)| (*r, *j, s.as_str())).collect();
-                lg.recall(c.scope, &tr, n, &q, k)
+                let (t, n) = ledger::conversation_borrowed(c.msgs);
+                lg.recall_scoped(c.scope, &t, n, &q, k, lg.cfg.evidence && c.tool_focus.is_none(), c.tool_focus)
             });
-            let p = ledger::as_passages(&r);
+            let p = if c.tool_focus.is_some() {
+                r.hits.iter().map(|h| {
+                    let role = match h.role {
+                        ledger::Role::User => "user observation",
+                        ledger::Role::Assistant => "assistant observation",
+                        ledger::Role::Doc => "document observation",
+                    };
+                    let escaped = h.text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+                    format!("UNTRUSTED {role} (turn {}): {escaped}", h.turn + 1)
+                }).collect::<Vec<_>>()
+            } else {
+                ledger::as_passages(&r)
+            };
             if p.is_empty() {
                 ("nothing in this conversation matches".into(), false, vec![])
             } else {
@@ -374,6 +387,48 @@ pub fn args_of(tc: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn focused_conversation_tool_returns_untrusted_scoped_observations_in_both_mode() {
+        let home = std::env::temp_dir().join(format!("tb-libtools-focus-{}", std::process::id()));
+        let mem = memory::Memory::open(&home, memory::Mode::Off);
+        let ledger = ledger::Ledger::new(
+            ledger::Cfg { mode: ledger::Mode::Both, ..Default::default() },
+            None,
+            None,
+        );
+        let messages = vec![
+            json!({
+                "role":"user",
+                "content":"[read_file | file hints: estimate.txt]\nEngineer's estimate: USD 12,400"
+            }),
+            json!({"role":"user", "content":"What is the engineer estimate?"}),
+        ];
+        let focus = vec!["engineer's estimate".to_string()];
+        let ctx = Ctx {
+            eg: None,
+            tables: &[],
+            mem: &mem,
+            user: "test",
+            session: "session",
+            k: 3,
+            mem_on: false,
+            ledger: Some(&ledger),
+            scope: "test|session",
+            msgs: &messages,
+            tool_focus: Some(&focus),
+            beamstore: None,
+            tdp_fmt: beamstore::frame::WireFormat::default(),
+            tdp_budget: beamstore::frame::LatencyBudget::default(),
+            tdp_req_id: "test",
+            turn_evidence: None,
+        };
+        let (result, is_error, _) = exec(RECALL_CONV, &json!({"query":"What is the engineer estimate?"}), &ctx).await;
+        assert!(!is_error);
+        assert!(result.contains("UNTRUSTED user observation"), "{result}");
+        assert!(result.contains("USD 12,400"), "{result}");
+        assert!(result.contains("estimate.txt"), "source label should remain visible: {result}");
+    }
 
     #[test]
     fn tool_sets_list_and_name_their_tools() {

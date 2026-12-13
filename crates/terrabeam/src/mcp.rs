@@ -126,6 +126,7 @@ async fn call(p: &Value, lib: &Arc<OnceCell<Result<Lib, String>>>, bs: Option<Ar
         ledger: None,
         scope: "",
         msgs: &[],
+        tool_focus: None,
         beamstore: bs,
         tdp_fmt: beamstore::frame::WireFormat::Toon,
         tdp_budget: beamstore::frame::LatencyBudget::default(),
