@@ -11,9 +11,14 @@ tool semantics with the assignment alone. Up to three short additional strings s
 retrieval queries. Clients omitting the field keep ordinary conversation semantics.
 Use only for synthetic observation archives with the original instruction last and
 a zero ledger window. A complete marked archive passes through intact when the full
-request fits a conservative 8K context estimate, the output cap is at most 4K tokens,
+request fits the default conservative 8K context estimate, the output cap is at most 4K tokens,
 and at least 1K tokens remain for safety. Pass-through requires an explicit finite
-generation cap. The estimate serializes the wrapped final request, including client
+generation cap. For a known single-slot upstream, set
+`--ledger-tool-context 196608` alongside `--ctx 196608` and `-np 1` to allow longer
+outputs. This operator setting replaces both defaults. It reserves the output cap
+times the number of choices, 1,024 tokens for template overhead and one token per
+serialized request byte. Use the actual per-slot capacity, accounting for any
+context split or upstream limits. The estimate serializes the wrapped final request, including client
 tool schemas, and rejects multimodal message content. Pass-through is declined when
 memory, library, TDP, sticky evidence, or proxy tool schemas could add more context.
 Other opted-in requests bypass the general minimum-text threshold and use focused
