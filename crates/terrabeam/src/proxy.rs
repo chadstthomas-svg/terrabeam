@@ -189,7 +189,7 @@ fn short_sources_question(text: &str) -> Option<&str> {
             .collect::<Vec<_>>();
         let mut appended = None;
         for start in starts {
-            if start < 2 || !text[..start].ends_with("\n\n") {
+            if start < tail_start.saturating_add(2) || !text[..start].ends_with("\n\n") {
                 continue;
             }
             let previous_question = text[tail_start..start - 2].trim();
@@ -2076,6 +2076,15 @@ mod tests {
         );
         assert_eq!(enriched_question(&enriched), Some(question));
         assert_eq!(original_turn_for_ledger(&enriched), Some(question.to_string()));
+    }
+
+    #[test]
+    fn nested_generated_sources_header_at_question_start_does_not_panic() {
+        let source = [inject::Src { table: "memory", title: "a", text: "note" }];
+        let inner = inject::render_with(inject::Format::Sources, "q", &source, "inner", TOOL_FOCUS_TAIL);
+        let outer = inject::render_with(inject::Format::Sources, &inner, &source, "outer", TOOL_FOCUS_TAIL);
+
+        assert_eq!(enriched_question(&outer), Some(inner.as_str()));
     }
 
     #[test]
