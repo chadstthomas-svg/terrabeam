@@ -2,6 +2,7 @@ import json
 import unittest
 from unittest.mock import AsyncMock, patch
 from progress import Progress, evidence
+from ple_evidence import MAX_EVIDENCE_ROWS
 from test_ple_evidence import claim
 
 
@@ -17,6 +18,14 @@ class TestProgress(unittest.IsolatedAsyncioTestCase):
         args["rows"][1]["unit"] = "USD/m"
         with patch("progress.subprocess.run", side_effect=OSError):
             self.assertIn("No verified total", evidence("e", args))
+
+    def test_evidence_row_limit_matches_tool_schema(self):
+        rows = [claim(str(i), "note", "x", "text", source="s", evidence="")
+                for i in range(MAX_EVIDENCE_ROWS)]
+        accepted = evidence("c", {"mode": "track", "rows": rows})
+        self.assertIn('"selected"', accepted)
+        rejected = evidence("c", {"mode": "track", "rows": rows + [claim("overflow", "note", "x", "text")]})
+        self.assertIn(f"Submit between 1 and {MAX_EVIDENCE_ROWS}", rejected)
 
     def test_repeat_and_reset(self):
         p = Progress()

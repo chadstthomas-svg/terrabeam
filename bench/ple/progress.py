@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from ple_evidence import ple_evidence_reconcile
+from ple_evidence import MAX_EVIDENCE_ROWS, ple_evidence_reconcile
 
 
 def mode(arm):
@@ -16,8 +16,8 @@ def mode(arm):
 def evidence(arm, args):
     if not isinstance(args, dict) or args.get("mode") != mode(arm):
         return "Invalid evidence mode for this run. Use " + mode(arm)
-    if not isinstance(args.get("rows"), list) or not 1 <= len(args["rows"]) <= 100:
-        return "Submit between 1 and 100 evidence rows."
+    if not isinstance(args.get("rows"), list) or not 1 <= len(args["rows"]) <= MAX_EVIDENCE_ROWS:
+        return f"Submit between 1 and {MAX_EVIDENCE_ROWS} evidence rows."
     try:
         result = ple_evidence_reconcile(args)
         if result.get("calculations"):
