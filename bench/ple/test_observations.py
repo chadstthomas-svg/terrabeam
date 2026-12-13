@@ -9,7 +9,9 @@ def chunks(result, cid="1"):
 class Tests(unittest.TestCase):
     def test_archive(self):
         for body in ("exit code 0\n(no output)", "exit code 0\n"):
-            self.assertEqual(chunks(body), [])
+            empty = chunks(body)
+            self.assertEqual(len(empty), 1)
+            self.assertIn("(no output)", empty[0][1]["content"])
         failed = chunks("exit code 2\nmissing")
         self.assertIn("Command status: exit code 2", failed[0][1]["content"])
         self.assertIn("missing", failed[0][1]["content"])
@@ -60,6 +62,33 @@ class Tests(unittest.TestCase):
         versions = lo.wire_messages([], "task", [*old, *other, *new])
         self.assertEqual([m["content"].split("\n", 1)[1] for m in versions[:-1]],
                          ["A version 1", "B version", "A version 2"])
+        headers = [m["content"].split("\n", 1)[0] for m in versions[:-1]]
+        self.assertIn("version ", headers[0])
+        self.assertEqual(headers[1], "[bash | file hints: B.txt]")
+        self.assertIn("version ", headers[2])
+
+    def test_simple_single_chunk_reads_keep_clean_pre_revision_wire(self):
+        observations = []
+        expected = []
+        for index in range(4):
+            path = f"/docs/file{index}.txt"
+            body = f"contents {index}"
+            observations.extend(lo.observation_chunks("read_file", {"path": path}, body, str(index)))
+            expected.append({
+                "role": "user",
+                "content": f"[read_file | file hints: file{index}.txt]\n{body}",
+            })
+        expected.append({"role": "user", "content": "Summarize these files."})
+        self.assertEqual(lo.wire_messages([], "Summarize these files.", observations), expected)
+
+    def test_multipart_headers_use_short_part_labels(self):
+        observations = list(lo.observation_chunks("read_file", {"path": "A.txt"}, "x" * 2_000, "a"))
+        result = lo.wire_messages([], "task", observations)
+        headers = [m["content"].split("\n", 1)[0] for m in result[:-1]]
+        self.assertEqual(len(headers), 4)
+        self.assertTrue(headers[0].endswith("| part 1/4]"))
+        self.assertTrue(headers[-1].endswith("| part 4/4]"))
+        self.assertTrue(all("source:" not in header for header in headers))
 
     def test_native_tail_is_bounded_and_full_output_stays_archived(self):
         full = "".join(chr(0x4E00 + index) for index in range(5_000))
@@ -123,6 +152,38 @@ class Tests(unittest.TestCase):
                              lo.MAX_NATIVE_TAIL_BYTES)
         self.assertTrue(any("output-old" in m["content"] for m in result if m.get("role") == "user"))
         self.assertTrue(any("output-middle" in m["content"] for m in result if m.get("role") == "user"))
+
+    def test_round_limit_preserves_partial_oldest_archive_result(self):
+        oldest = "trailing diagnostic that must survive\n" + "details " * 1_000
+        messages = [{"role": "user", "content": "question"}]
+        for index, value in enumerate((oldest, "middle", "newer", "newest")):
+            call_id = f"call-{index}"
+            messages.extend([
+                {"role": "assistant", "tool_calls": [{"id": call_id, "function": {"name": "read_file", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": call_id, "content": value},
+            ])
+        first = list(lo.observation_chunks("read_file", {"path": "old.txt"}, oldest, "call-0"))
+        self.assertGreater(len(first), 1)
+        other = []
+        for index, value in enumerate(("middle", "newer", "newest"), start=1):
+            other.extend(lo.observation_chunks("read_file", {"path": f"{index}.txt"}, value, f"call-{index}"))
+        result = lo.wire_messages(messages, "question", [first[0], *other])
+        native_oldest = next(m for m in result if m.get("tool_call_id") == "call-0")
+        self.assertEqual(native_oldest["content"], oldest)
+
+    def test_empty_result_record_makes_native_round_budgetable(self):
+        large_command = "cat <<'EOF'\n" + "line\n" * 1_000 + "EOF"
+        messages = [
+            {"role": "user", "content": "Use the generated file."},
+            {"role": "assistant", "tool_calls": [{"id": "empty", "function": {"name": "bash", "arguments": large_command}}]},
+            {"role": "tool", "tool_call_id": "empty", "content": ""},
+        ]
+        observations = list(lo.observation_chunks("bash", {"command": "cat <<'EOF'"}, "exit code 0\n(no output)", "empty"))
+        result = lo.wire_messages(messages, "Use the generated file.", observations)
+        self.assertFalse(any(m.get("tool_call_id") == "empty" for m in result))
+        self.assertTrue(any("(no output)" in m.get("content", "") for m in result))
+        native_tail = [m for m in result if m["role"] in {"assistant", "tool"}]
+        self.assertLessEqual(lo._json_bytes(native_tail), lo.MAX_NATIVE_TAIL_BYTES)
 
     def test_routing(self):
         self.assertEqual(lo.focus("What is the subtotal?", []), [])

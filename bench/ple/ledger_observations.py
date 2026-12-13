@@ -56,7 +56,7 @@ def observation_chunks(tool_name, args, result, call_id):
         else:
             result = body if separator else ""
     if result.strip() in {"", "(no output)"}:
-        return
+        result = "(no output)"
     files = list(dict.fromkeys(FILE.findall(str(args.get("path") or args.get("command", "")))))[:3]
     label = ", ".join(files)[:95] or "unknown"
     source_spec = json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
@@ -81,11 +81,16 @@ def observation_chunks(tool_name, args, result, call_id):
     for ordinal, content in enumerate(chunks):
         content_key = hashlib.sha256(content.encode()).hexdigest()[:16]
         source_position = f"{source_key}:{ordinal:08d}:{content_key}"
-        header = f"[{tool_name[:32]} | file hints: {label} | source: {source_position}]\n"
+        header = f"[{tool_name[:32]} | file hints: {label}]\n"
         yield call_id, {
             "role": "user",
             "content": header + content,
             "_tb_archive_key": source_position,
+            "_tb_source_key": source_key,
+            "_tb_tool_name": tool_name[:32],
+            "_tb_file_hints": label,
+            "_tb_archive_body": content,
+            "_tb_content_key": content_key,
             "_tb_archive_ordinal": ordinal,
             "_tb_archive_count": len(chunks),
         }
@@ -98,7 +103,8 @@ def last_agent_rounds(messages, turns=3):
     starts = [i for i, msg in enumerate(tail) if msg["role"] == "assistant"]
     if not starts:
         return []
-    tail = tail[starts[max(0, len(starts) - turns)]:]
+    if turns is not None:
+        tail = tail[starts[max(0, len(starts) - turns)]:]
     tool_ids = set()
     result = []
     for msg in tail:
@@ -131,7 +137,7 @@ def _json_bytes(messages):
 
 def bounded_agent_rounds(messages, turns=3, archived_call_ids=None):
     """Keep recent complete rounds inside a fixed budget; archive full clipped results separately."""
-    groups = _round_groups(copy.deepcopy(last_agent_rounds(messages, turns)))
+    groups = _round_groups(copy.deepcopy(last_agent_rounds(messages, None)))
     archived_call_ids = archived_call_ids or set()
     overflow_ids = set()
     for group in groups:
@@ -146,14 +152,30 @@ def bounded_agent_rounds(messages, turns=3, archived_call_ids=None):
                 keep = max(0, MAX_NATIVE_TOOL_RESULT_BYTES - len(marker.encode()))
                 msg["content"] = encoded[:keep].decode("utf-8", errors="ignore") + marker
                 overflow_ids.add(msg.get("tool_call_id"))
-    while groups and _json_bytes([msg for group in groups for msg in group]) > MAX_NATIVE_TAIL_BYTES:
+    def drop_oldest_archived_group():
+        def complete(group):
+            call_ids = {
+                call.get("id")
+                for message in group if message["role"] == "assistant"
+                for call in message.get("tool_calls") or []
+            }
+            call_ids.update(msg.get("tool_call_id") for msg in group if msg["role"] == "tool")
+            return all(call_id in archived_call_ids for call_id in call_ids)
+
         victim = next((index for index, group in enumerate(groups)
-                       if all(msg["role"] != "tool" or msg.get("tool_call_id") in archived_call_ids
-                              for msg in group)), None)
+                       if complete(group)), None)
         if victim is None:
-            break
+            return False
         dropped = groups.pop(victim)
         overflow_ids.update(msg.get("tool_call_id") for msg in dropped if msg["role"] == "tool")
+        return True
+
+    while len(groups) > turns:
+        if not drop_oldest_archived_group():
+            break
+    while groups and _json_bytes([msg for group in groups for msg in group]) > MAX_NATIVE_TAIL_BYTES:
+        if not drop_oldest_archived_group():
+            break
     return [msg for group in groups for msg in group], overflow_ids
 
 
@@ -190,8 +212,40 @@ def wire_messages(messages, instruction, observations: Iterable):
         if archive_key not in recent_keys:
             latest[key] = (index, message)
     archived = [message for _, message in sorted(latest.values(), key=lambda item: item[0])]
+    display_sources = {}
+    position_versions = {}
     for message in archived:
+        source = message.get("_tb_source_key")
+        ordinal = message.get("_tb_archive_ordinal")
+        display = (message.get("_tb_tool_name"), message.get("_tb_file_hints"))
+        if source is not None:
+            display_sources.setdefault(display, set()).add(source)
+            position_versions.setdefault((source, ordinal), set()).add(message.get("_tb_content_key"))
+    for message in archived:
+        if "_tb_archive_body" in message:
+            source = message["_tb_source_key"]
+            ordinal = message["_tb_archive_ordinal"]
+            count = message["_tb_archive_count"]
+            content_key = message["_tb_content_key"]
+            display = (message["_tb_tool_name"], message["_tb_file_hints"])
+            labels = []
+            if count > 1:
+                labels.append(f"part {ordinal + 1}/{count}")
+            if len(display_sources.get(display, ())) > 1:
+                labels.append(f"source {source[:6]}")
+            if len(position_versions.get((source, ordinal), ())) > 1:
+                labels.append(f"version {content_key[:6]}")
+            suffix = " | " + ", ".join(labels) if labels else ""
+            message["content"] = (
+                f"[{message['_tb_tool_name']} | file hints: {message['_tb_file_hints']}{suffix}]\n"
+                f"{message['_tb_archive_body']}"
+            )
         message.pop("_tb_archive_key", None)
+        message.pop("_tb_source_key", None)
+        message.pop("_tb_tool_name", None)
+        message.pop("_tb_file_hints", None)
+        message.pop("_tb_archive_body", None)
+        message.pop("_tb_content_key", None)
         message.pop("_tb_archive_ordinal", None)
         message.pop("_tb_archive_count", None)
     return [*system, *archived, {"role": "user", "content": query}, *tail]
