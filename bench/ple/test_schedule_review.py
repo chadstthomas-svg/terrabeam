@@ -1,0 +1,49 @@
+import json
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+import schedule_review as sr
+
+
+class ReviewTests(unittest.IsolatedAsyncioTestCase):
+    def test_routing(self):
+        for text in ("Verify the unit prices against the quantities.",
+                     "Reconcile this bill of quantities.", "Price the bid schedule."):
+            self.assertTrue(sr.priced_task(text))
+        for text in ("Check a structural design against its cost budget and quantities.",
+                     "Analyze reaction rates", "No file scores if token budget exhausted",
+                     "Review unit prices and quantities in EUR"):
+            self.assertFalse(sr.priced_task(text))
+
+    def test_decode(self):
+        self.assertEqual(sr.decode('```json\n[1]\n```'), [1])
+        for invalid in ('NaN', '{"id":1,"id":2}', "x"*120001):
+            with self.assertRaises(ValueError):
+                sr.decode(invalid)
+
+    async def test_review(self):
+        agent = Mock(schedule_checked=False, schedule_enabled=True, finish_margin=180)
+        agent.session.time_left.return_value = 3600
+        agent.session.log = AsyncMock()
+        inventory = [{"line_id":"X"}]
+        agent.complete = AsyncMock(side_effect=[
+            Mock(text=json.dumps(inventory), calls={}, finish="stop"),
+            Mock(text='{"expected_lines":[]}', calls={}, finish="stop")])
+        with patch("schedule_review.request", return_value="extract"), patch(
+                "schedule_review.review", return_value={"computed_total":None}) as audit:
+            feedback = await sr.check_before_submit(agent, "draft", str)
+            audit.assert_called_once_with(inventory, {"expected_lines":[]})
+            self.assertIn("draft", feedback)
+        self.assertEqual(await sr.check_before_submit(agent, "done", str), "")
+        self.assertEqual(agent.complete.await_count, 2)
+
+    async def test_deadline_and_invalid(self):
+        a = Mock(schedule_checked=False, schedule_enabled=True, finish_margin=180)
+        a.session.log = AsyncMock()
+        a.session.time_left.return_value = 60
+        self.assertFalse(await sr.check_before_submit(a, "draft", str))
+        a.complete.assert_not_called()
+        a.schedule_checked = False
+        a.session.time_left.return_value = 4000
+        a.complete = AsyncMock(return_value=Mock(text="bad",calls={},finish="stop"))
+        self.assertIn("No validated total",await sr.check_before_submit(a,"draft",str))

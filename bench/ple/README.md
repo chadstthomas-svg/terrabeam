@@ -60,3 +60,21 @@ file edit. Shell writes and remote operations can go unrecognized. At most eight
 reminders are issued. For assignments naming output/ the review checks for at
 least one nonempty file there. Format, content and remote delivery require the
 agent to verify them separately. No submission is rejected automatically.
+
+## Automatic schedule review (experimental F arm)
+
+With the companion schedule_audit.py installed in this directory, run
+`python prepare_schedule.py focused candidate-f` using the same focused input
+as C. Install the generated files with the original dependencies. The harness
+keeps C's evidence tool and routes from the assignment only. A cost objective
+alone does not trigger a pricing review. The routing rules target English USD
+price schedules and may miss other phrasings.
+
+For priced work the harness requests a source inventory and a separate draft
+transcription automatically before accepting the first final answer. The
+deterministic audit checks the draft against the first inventory. Its feedback
+gets one revision cycle inside the original time and output limits. Near the
+deadline the harness keeps the draft. Logs distinguish computed, unresolved,
+incomplete and skipped checks. Both extractions are model supplied. An item
+missing from both, an invented quote or a mistaken reading of a drawing can
+survive this check. Scores must be measured on the final submitted files.
