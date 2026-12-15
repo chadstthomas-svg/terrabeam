@@ -124,23 +124,23 @@ terrabeam run unsloth/Qwen3-8B-GGUF --kv-disk                         # long con
     prompt cache intact; complex queries escalate to self-healing semantic SQL with post-flight number verification
     (<code>--sql-verify</code>).</p>
     <div class="grid3" style="margin-top:24px;margin-bottom:24px">
-      <div class="card"><h3>0-turn faceted RAG v2</h3><p>Exact entity, season and role facets with RRF fusion and deterministic sub-query planning: 1.00 round, ~530 prompt tokens.</p></div>
+      <div class="card"><h3>0-turn faceted RAG v2</h3><p>Exact entity, season and role facets with RRF fusion and deterministic sub-query planning. The runs averaged 1.00–1.01 rounds and about 530 prompt tokens.</p></div>
       <div class="card"><h3>Self-healing SQL</h3><p>Canonical views, alias crosswalks, schema + sample-row hints on binder errors, and a duplicate-query circuit breaker.</p></div>
       <div class="card"><h3>TOON &amp; post-flight verify</h3><p>Raw UTF-8 XML-framed TOON (~27% fewer tokens than JSON) and automatic single-turn repair of unsupported numbers.</p></div>
     </div>
     <table>
-      <tr><th>Benchmark (<code>X-Ledger: off</code>)</th><th>Model</th><th>Closed</th><th>v1 RAG</th><th>Base SQL</th><th>RAG v2 (1 rnd)</th><th>TDP SQL</th></tr>
-      <tr><td>D2 structured stats (n = 936)</td><td>Moon-Beam 3</td><td>15.2%</td><td>61.2%</td><td>93.0%</td><td><strong>95.8%</strong> (1.68 s)</td><td><strong>98.9%</strong></td></tr>
-      <tr><td>D2 structured stats (n = 936)</td><td>Gemma 4 26B-A4B</td><td>10.4%</td><td>57.0%</td><td>86.9%</td><td><strong>95.9%</strong> (1.43 s)</td><td><strong>94.4%</strong></td></tr>
-      <tr><td>D2 structured stats (n = 936)</td><td>Qwen 3.8 27B</td><td>9.5%</td><td>58.6%</td><td>91.3%</td><td><strong>95.6%</strong> (4.40 s)</td><td><strong>98.6%</strong></td></tr>
+      <tr><th>Benchmark (<code>X-Ledger: off</code>)</th><th>Model</th><th>Closed</th><th>v1 RAG</th><th>Base SQL</th><th>RAG v2</th><th>TDP SQL</th></tr>
+      <tr><td>D2 structured stats (n = 936)</td><td>Moon-Beam 3</td><td>15.2%</td><td>61.2%</td><td>92.9%</td><td><strong>95.8%</strong> (1.68 s)</td><td><strong>98.9%</strong></td></tr>
+      <tr><td>D2 structured stats (n = 936)</td><td>Gemma 4 26B-A4B</td><td>10.4%</td><td>57.1%</td><td>86.9%</td><td><strong>95.9%</strong> (1.43 s)</td><td><strong>94.4%</strong></td></tr>
+      <tr><td>D2 structured stats (n = 936)</td><td>Qwen 3.8 27B</td><td>9.5%</td><td>58.5%</td><td>91.3%</td><td><strong>95.6%</strong> (4.40 s)</td><td><strong>98.6%</strong></td></tr>
       <tr><td>D4 multi-number notes (n = 300)</td><td>Moon-Beam 3</td><td>0.0%</td><td>100.0%</td><td>82.0%</td><td><strong>99.7%</strong> (299/300)</td><td><strong>99.7%</strong></td></tr>
       <tr><td>D4 multi-number notes (n = 300)</td><td>Gemma 4 26B-A4B</td><td>0.0%</td><td>100.0%</td><td>23.7%</td><td><strong>99.3%</strong> (298/300)</td><td><strong>95.0%</strong></td></tr>
       <tr><td>D4 multi-number notes (n = 300)</td><td>Qwen 3.8 27B</td><td>0.0%</td><td>99.3%</td><td>68.7%</td><td><strong>99.7%</strong> (299/300)</td><td><strong>99.3%</strong></td></tr>
     </table>
     <figure style="margin-top:24px"><img src="assets/beamstore-tdp-accuracy.png" alt="BeamStore and TDP accuracy across Moon-Beam 3, Gemma 4 and Qwen 3.8 on D2 and D4.">
-    <figcaption>Structured data accuracy (X-Ledger: off, 11,232 evaluations, 0 errors): Engram v2 RAG reaches 95.6–95.9% (D2) and 99.3–99.7% (D4) in 1.00 round; TDP SQL reaches 98.9% on D2.</figcaption></figure>
+    <figcaption>Structured data accuracy with the session ledger off. The 15 runs logged 10,224 scored evaluations with zero execution errors. Engram v2 RAG scored 95.6–95.9% on D2 and 99.3–99.7% on D4, averaging 1.00–1.01 rounds. TDP SQL reached 98.9% on D2.</figcaption></figure>
     <figure style="margin-top:22px"><img src="assets/tdp-latency-tokens.png" alt="Zero-turn RAG v2 and TDP Auto median latency and prompt token savings compared to multi-round SQL.">
-    <figcaption>Median latency (1.43–1.68 s vs. 3.26–7.66 s) and mean prompt tokens (~530 vs. ~1,437–1,613) on D2 (n = 936).</figcaption></figure>
+    <figcaption>On D2 (n = 936), Engram v2 RAG ran in 1.43–4.40 s median with 523–536 mean prompt tokens. TDP SQL ran in 3.26–7.66 s median with about 1,440–1,610 mean prompt tokens.</figcaption></figure>
     <p class="intro" style="margin-top:14px">Architecture, wire codecs, device profiles (including pure-Rust <code>--no-default-features</code> builds for Android, Windows on ARM and macOS) and HTTP headers:
     <a href="https://github.com/chadstthomas-svg/terrabeam/blob/master/docs/tdp-beamstore.md">docs/tdp-beamstore.md</a>.</p>
   </section>

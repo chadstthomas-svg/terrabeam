@@ -53,11 +53,11 @@ Response telemetry headers:
 
 ## Phase 3 Cluster Ablations (`X-Ledger: off`, `gpu01` L40S, TOON)
 
-All 15 Phase 3 runs (`11,232` items, `0` errors) evaluated Diamond-Bench D2 (`936` items) and D4 (`300` items) with the conversation ledger disabled:
+All 15 Phase 3 runs (10,224 scored evaluations, zero execution errors) evaluated Diamond-Bench D2 (`936` items) and D4 (`300` items) with the conversation ledger disabled:
 
 | Dataset | Model | Arm | Accuracy | Confident Wrong | Avg Rounds | Avg Prompt Tok | p50 / p95 ms | McNemar `p` vs Base SQL |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| D2 (936) | MB3-base | Baseline SQL (`sql`) | 870/936 (93.0%) | 6.9% | — | — | — | — |
+| D2 (936) | MB3-base | Baseline SQL (`sql`) | 870/936 (92.9%) | 6.9% | — | — | — | — |
 | D2 (936) | MB3-base | `tdp_sql` | **926/936 (98.9%)** | **1.1%** | 2.38 | 1436.5 | 3263 / 7629 | `1.35e-11` |
 | D2 (936) | MB3-base | `rag_v2` | 897/936 (95.8%) | 4.2% | **1.00** | **535.5** | **1681 / 2847** | `0.0101` |
 | D2 (936) | MB3-base | `tdp_auto` | 902/936 (96.4%) | 3.5% | 1.02 | 546.1 | 1609 / 3065 | `0.0016` |

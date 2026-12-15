@@ -298,18 +298,20 @@ terrabeam proxy --upstream http://127.0.0.1:8000 \
   C++ DuckDB toolchain required.
 
 **Measured with the session ledger turned off (`X-Ledger: off`)** across three models on 1,236 structured multi-table (`D2`,
-n = 936) and multi-number (`D4`, n = 300) benchmark tasks on L40S GPUs (`11,232` evaluations, `0` errors) — lifting single-turn
-accuracy **+34 to +39 points over v1 RAG** while cutting median latency **1.8×–2.6×** and prompt tokens **~2.7×** versus multi-round SQL:
+n = 936) and multi-number (`D4`, n = 300) benchmark tasks on L40S GPUs. The 15 Phase 3 runs logged **10,224 scored
+evaluations with zero execution errors**. On D2, Engram v2 RAG gained **34.6–38.9 percentage points over v1 RAG**.
+Median RAG latency was **1.43–4.40 s** and mean prompt size was **523–536 tokens**, compared with **3.26–7.66 s**
+and **about 1,440–1,610 tokens** for TDP SQL.
 
 ![BeamStore and TDP accuracy across Moon-Beam 3, Gemma 4 and Qwen 3.8 on D2 and D4](assets/beamstore-tdp-accuracy.png)
 
 ![Zero-turn RAG v2 and TDP Auto median latency and prompt token efficiency compared to multi-round SQL](assets/tdp-latency-tokens.png)
 
-| Dataset | Model | Closed-book | v1 Tables / RAG | Baseline SQL | **RAG v2** (1.00 round) | **TDP SQL** (`--sql-verify`) | **TDP Auto** (~1.01 rounds) |
+| Dataset | Model | Closed-book | v1 Tables / RAG | Baseline SQL | **RAG v2** (1.00–1.01 avg. rounds) | **TDP SQL** (`--sql-verify`) | **TDP Auto** (~1.01 rounds) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| D2 (936) | Moon-Beam 3 | 15.2% | 61.2% | 93.0% | **95.8%** (p50 1.68 s) | **98.9%** (cw 1.1%) | **96.4%** (p50 1.61 s) |
-| D2 (936) | Gemma 4 26B-A4B | 10.4% | 57.0% | 86.9% | **95.9%** (p50 1.43 s) | **94.4%** | **96.2%** (p50 1.50 s) |
-| D2 (936) | Qwen 3.8 27B | 9.5% | 58.6% | 91.3% | **95.6%** (p50 4.40 s) | **98.6%** (cw 1.4%) | **96.3%** (p50 4.20 s) |
+| D2 (936) | Moon-Beam 3 | 15.2% | 61.2% | 92.9% | **95.8%** (p50 1.68 s) | **98.9%** (cw 1.1%) | **96.4%** (p50 1.61 s) |
+| D2 (936) | Gemma 4 26B-A4B | 10.4% | 57.1% | 86.9% | **95.9%** (p50 1.43 s) | **94.4%** | **96.2%** (p50 1.50 s) |
+| D2 (936) | Qwen 3.8 27B | 9.5% | 58.5% | 91.3% | **95.6%** (p50 4.40 s) | **98.6%** (cw 1.4%) | **96.3%** (p50 4.20 s) |
 | D4 (300) | Moon-Beam 3 | 0.0% | 100.0% | 82.0% | **99.7%** (299/300) | **99.7%** (299/300) | — |
 | D4 (300) | Gemma 4 26B-A4B | 0.0% | 100.0% | 23.7% | **99.3%** (298/300) | **95.0%** (285/300) | — |
 | D4 (300) | Qwen 3.8 27B | 0.0% | 99.3% | 68.7% | **99.7%** (299/300) | **99.3%** (298/300) | — |
