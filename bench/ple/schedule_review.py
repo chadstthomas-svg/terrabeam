@@ -56,16 +56,28 @@ def _unique(pairs):
 def decode(text):
     if len(text) > 120000:
         raise ValueError("oversized response")
-    if text.count("```") > 2:
-        raise ValueError("multiple fences")
-    match = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", text, re.S | re.I)
-    if not match and text.count("```") == 2:
-        before, block, after = text.split("```")
-        # Only one explicitly labelled JSON block. Never splice fragments.
-        if (re.match(r"(?i)^json[ \t]*\r?\n", block)
-                and not re.search(r"[{\[]", before + after)):
-            text = block[4:]
-    return json.loads(match[1] if match else text, object_pairs_hook=_unique,
+    source = text.strip()
+    lines = [line[:-1] if line.endswith("\r") else line
+             for line in source.split("\n")]
+    body = None
+    # Markdown fences occupy their own lines. Backticks inside JSON strings
+    # are ordinary evidence content and must not affect fence detection.
+    if (len(lines) >= 3
+            and re.fullmatch(r"```(?:json)?[ \t]*", lines[0], re.I)
+            and lines[-1].strip() == "```"):
+        body = "\n".join(lines[1:-1])
+    elif len(lines) >= 3:
+        # Preserve one explicitly-labelled JSON block surrounded by prose,
+        # but never splice surrounding JSON data.
+        openers = [i for i, line in enumerate(lines)
+                   if re.fullmatch(r"```json[ \t]*", line, re.I)]
+        closers = [i for i, line in enumerate(lines) if line.strip() == "```"]
+        if len(openers) == 1 and len(closers) == 1 and openers[0] < closers[0]:
+            before = "\n".join(lines[:openers[0]])
+            after = "\n".join(lines[closers[0] + 1:])
+            if not re.search(r"[{\[]", before + after):
+                body = "\n".join(lines[openers[0] + 1:closers[0]])
+    return json.loads(body if body is not None else source, object_pairs_hook=_unique,
                       parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
 
 
@@ -116,7 +128,9 @@ async def check_before_submit(agent, summary, visible):
                 *original[1:], {"role": "user", "content": query}]
             agent.schedule_extract = True
             try:
-                reply = await agent.complete(tool_choice="none", head="")
+                # A private extraction stream must not replace the saved
+                # deliverable if the underlying stream is cut off or cancelled.
+                reply = await agent.complete(tool_choice="none", head=None)
             finally:
                 agent.messages = original
                 agent.schedule_extract = False

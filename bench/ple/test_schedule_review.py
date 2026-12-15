@@ -1,3 +1,4 @@
+import asyncio
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,6 +22,43 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
             prepare.assert_not_called()
             self.assertFalse(dst.exists())
 
+    def test_generator_uses_private_query_as_wire_instruction_only_when_extracting(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "source"
+            dst = root / "output"
+            src.mkdir()
+            harness = '''
+import progress
+VARIANT = "c"
+def wire_messages(messages, instruction, observations): return messages
+def marked(messages): return messages
+class Agent:
+  def __init__(self, session):
+    self.session = session
+    self.progress = progress.Progress()
+    # head: the text of an answer
+  async def stream(self, messages):
+    messages=wire_messages(marked(messages), self.session.instruction, self.observations),
+  async def complete(self):
+    while True:
+      if True:
+          return text or self.session.final_message
+    return f"evidence arm={VARIANT}"
+'''
+
+            def fake_prepare(_src, destination, arm):
+                self.assertEqual(arm, "c")
+                destination.mkdir()
+                (destination / "serve.py").write_text(harness)
+
+            with patch.object(ps, "prepare", side_effect=fake_prepare):
+                ps.generate(src, dst)
+            generated = (dst / "serve.py").read_text()
+            self.assertIn('messages[-1]["content"] if getattr(self, "schedule_extract", False)', generated)
+            self.assertIn("else self.session.instruction", generated)
+            self.assertEqual(generated.count("getattr(self, \"schedule_extract\", False)"), 1)
+
     def test_routing(self):
         for text in ("Verify the unit prices against the quantities.",
                      "Reconcile this bill of quantities.", "Price the bid schedule."):
@@ -32,6 +70,9 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
 
     def test_decode(self):
         self.assertEqual(sr.decode('```json\n[1]\n```'), [1])
+        evidence = [{"line_id": "A", "evidence": "See ``` in source\u2028and continue"}]
+        fenced = "```json\n" + json.dumps(evidence, ensure_ascii=False) + "\n```"
+        self.assertEqual(sr.decode(fenced), evidence)
         for invalid in ('NaN', '{"id":1,"id":2}', "x"*120001):
             with self.assertRaises(ValueError):
                 sr.decode(invalid)
@@ -89,3 +130,43 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(a.schedule_extract)
         self.assertEqual(a.complete.await_count,3)
         self.assertNotIn("private invalid text",str(a.session.log.await_args_list))
+
+    async def test_private_extraction_uses_no_head_and_cleans_up_on_cancellation(self):
+        original = [{"role": "system", "content": "original draft context"}]
+        agent = Mock(messages=original, schedule_checked=False, schedule_enabled=True,
+                     finish_margin=180, schedule_extract=False)
+        agent.session.instruction = "Price this schedule"
+        agent.session.final_message = "saved final draft"
+        agent.session.log = AsyncMock()
+        agent.session.time_left.return_value = 3600
+
+        async def cancel(**kwargs):
+            self.assertIsNone(kwargs["head"])
+            self.assertEqual(kwargs["tool_choice"], "none")
+            raise asyncio.CancelledError()
+
+        agent.complete = AsyncMock(side_effect=cancel)
+        with self.assertRaises(asyncio.CancelledError):
+            await sr.check_before_submit(agent, "saved final draft", str)
+        self.assertIs(agent.messages, original)
+        self.assertFalse(agent.schedule_extract)
+        self.assertEqual(agent.session.final_message, "saved final draft")
+
+    async def test_private_extraction_timeout_preserves_final_draft(self):
+        original = [{"role": "system", "content": "original draft context"}]
+        agent = Mock(messages=original, schedule_checked=False, schedule_enabled=True,
+                     finish_margin=180, schedule_extract=False)
+        agent.session.instruction = "Price this schedule"
+        agent.session.final_message = "saved final draft"
+        agent.session.log = AsyncMock()
+        agent.session.time_left.return_value = 3600
+
+        async def timeout(**kwargs):
+            self.assertIsNone(kwargs["head"])
+            raise TimeoutError("private extraction timed out")
+
+        agent.complete = AsyncMock(side_effect=timeout)
+        self.assertEqual(await sr.check_before_submit(agent, "saved final draft", str), "")
+        self.assertIs(agent.messages, original)
+        self.assertFalse(agent.schedule_extract)
+        self.assertEqual(agent.session.final_message, "saved final draft")
