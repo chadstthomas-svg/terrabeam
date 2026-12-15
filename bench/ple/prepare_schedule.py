@@ -5,6 +5,12 @@ from prepare_variants import prepare
 
 
 def generate(src, dst):
+    audit = Path(__file__).with_name("schedule_audit.py")
+    if not audit.is_file():
+        raise FileNotFoundError(
+            f"schedule_audit.py is required to generate the schedule-review variant; "
+            f"install the companion module at {audit} first"
+        )
     prepare(src, dst, "c")
     path = dst / "serve.py"
     text = path.read_text()
@@ -31,8 +37,8 @@ def generate(src, dst):
         text = text.replace(old, new)
     compile(text, str(path), "exec")
     path.write_text(text)
-    for name in ("schedule_review.py", "schedule_audit.py"):
-        shutil.copy(Path(__file__).with_name(name), dst)
+    shutil.copy(Path(__file__).with_name("schedule_review.py"), dst)
+    shutil.copy(audit, dst)
 
 
 if __name__ == "__main__":

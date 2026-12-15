@@ -1,11 +1,26 @@
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 import schedule_review as sr
+import prepare_schedule as ps
 
 
 class ReviewTests(unittest.IsolatedAsyncioTestCase):
+    def test_generator_explains_missing_companion_before_creating_output(self):
+        with TemporaryDirectory() as tmp:
+            module_path = Path(tmp) / "prepare_schedule.py"
+            src = Path(tmp) / "source"
+            dst = Path(tmp) / "output"
+            src.mkdir()
+            with patch.object(ps, "__file__", str(module_path)), patch.object(ps, "prepare") as prepare:
+                with self.assertRaisesRegex(FileNotFoundError, "schedule_audit.py.*install the companion module"):
+                    ps.generate(src, dst)
+            prepare.assert_not_called()
+            self.assertFalse(dst.exists())
+
     def test_routing(self):
         for text in ("Verify the unit prices against the quantities.",
                      "Reconcile this bill of quantities.", "Price the bid schedule."):
