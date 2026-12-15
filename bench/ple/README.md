@@ -38,3 +38,25 @@ to a private JSONL file with keys id, question, focus (string array), old and ne
 `cargo test --release -p terrabeam --no-default-features --features ort replay_tool_archive -- --ignored --nocapture`.
 Output contains raw retrieved passages. Keep it local. The test uses the first
 available auxiliary model revision, no generation, and a six-hit target.
+
+## Evidence and completion experiments
+
+Run `python prepare_variants.py focused candidate d` after preparing the focused
+directory above. Copy the generated Python files alongside the existing harness
+dependencies. Use c for evidence tracking, d for pricing, or e for pricing plus
+progress reminders and one pre-submission review if time permits. The generation
+and sampling settings stay with the caller. Use a separate session for every trial.
+
+For d and e build the companion BeamStore encoder from the ple-tdp branch with
+`cargo build --release --target x86_64-unknown-linux-musl -p beamstore --no-default-features --example ple_tdp`.
+Install the resulting executable as `ple_tdp` next to serve.py in the harness
+image. Calculations use Decimal on explicit claims. TDP carries the result table.
+Source quotes, item coverage and units remain model supplied. A tool call can
+validate a subset without covering the assignment. Check the harness logs for
+actual usage before attributing any score change to the tool.
+
+The progress variant tracks repeated result text and calls since an explicit
+file edit. Shell writes and remote operations can go unrecognized. At most eight
+reminders are issued. For assignments naming output/ the review checks for at
+least one nonempty file there. Format, content and remote delivery require the
+agent to verify them separately. No submission is rejected automatically.
