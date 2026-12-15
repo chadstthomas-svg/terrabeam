@@ -29,30 +29,30 @@ _DECIMAL_OR_BLANK = {"anyOf": [_DECIMAL_SCHEMA, {"type": "string", "const": ""}]
 def tool_schema():
     """Return a closed JSON schema suitable for a model function tool."""
     strval = {"type": "string"}
-    evidence = {"type": "string", "minLength": 1}
+    evidence = {"type": "string", "minLength": 1, "pattern": r"\S"}
     expected = {
-        "line_id": {"type": "string", "minLength": 1},
-        "description": {"type": "string", "minLength": 1},
+        "line_id": evidence,
+        "description": evidence,
         "source": evidence,
         "evidence": evidence,
     }
     draft = {
-        "line_id": {"type": "string", "minLength": 1},
+        "line_id": evidence,
         "status": {"type": "string", "enum": ["priced", "excluded"]},
         "quantity": _DECIMAL_SCHEMA, "unit": strval, "unit_price": _DECIMAL_SCHEMA,
         "rate_unit": {"type": "string", "description": "USD/<same unit>"},
         "extension": _RESULT_SCHEMA, "source": evidence, "evidence": evidence,
-        "reason": {"type": "string"},
+        "reason": strval,
     }
     condition = {
-        "charge_id": {"type": "string", "minLength": 1},
-        "component_line_id": {"type": "string", "minLength": 1},
+        "charge_id": evidence,
+        "component_line_id": evidence,
         "measured_quantity": _DECIMAL_SCHEMA, "allowance": _DECIMAL_SCHEMA, "unit": {"type": "string", "pattern": _UNIT_SCHEMA_PATTERN}, "rate": _DECIMAL_SCHEMA,
         "rate_unit": {"type": "string", "pattern": _RATE_UNIT_SCHEMA_PATTERN, "description": "USD/<same unit>"},
         "extension": _RESULT_SCHEMA, "source": evidence, "evidence": evidence,
     }
     supplemental = {
-        "charge_id": {"type": "string", "minLength": 1},
+        "charge_id": evidence,
         "basis": {"type": "string", "enum": ["fixed", "quantity"]},
         "amount": _DECIMAL_OR_BLANK, "quantity": _DECIMAL_OR_BLANK, "unit": strval,
         "unit_price": _DECIMAL_OR_BLANK, "rate_unit": {"type": "string", "description": "USD/<same unit>; blank for fixed charges"}, "extension": _RESULT_SCHEMA,
@@ -77,6 +77,7 @@ def tool_schema():
                             "allOf": [{
                                 "if": {"properties": {"status": {"const": "excluded"}}},
                                 "then": {"required": ["reason"], "properties": {
+                                    "reason": evidence,
                                     "extension": {"type": "string", "pattern": rf"^0(?:\.0{{1,{MAX_RESULT_SCALE}}})?$"},
                                 }},
                             }, {
@@ -177,6 +178,10 @@ def schedule_audit(payload):
         if row["status"] == "excluded":
             if not isinstance(row.get("reason"), str) or not row["reason"].strip():
                 errors.append({"section": "draft_lines", "index": i, "error": "excluded line requires an explicit reason"})
+            for key in ("quantity", "unit_price"):
+                decimal_error = _decimal_error(row[key])
+                if decimal_error:
+                    errors.append({"section": "draft_lines", "index": i, "error": f"{key}: {decimal_error}"})
             if _decimal_error(row.get("extension"), MAX_RESULT_LENGTH, MAX_RESULT_SCALE) is not None or Decimal(row["extension"]) != 0:
                 errors.append({"section": "draft_lines", "index": i, "error": "excluded line extension must be zero"})
             continue
@@ -253,6 +258,8 @@ def schedule_audit(payload):
                 errors.append({"section": "supplemental", "index": i, "error": err}); continue
             if not _valid_text_fields(row, ("charge_id", "basis", "source", "evidence")):
                 errors.append({"section": "supplemental", "index": i, "error": "charge_id, basis, source, and evidence must be non-empty strings"}); continue
+            if any(not isinstance(row[key], str) for key in keys):
+                errors.append({"section": "supplemental", "index": i, "error": "all supplemental fields must be strings"}); continue
             charge_id = row["charge_id"]
             if charge_id in seen_charges:
                 errors.append({"section": "supplemental", "index": i, "error": "duplicate charge_id"}); continue
@@ -266,6 +273,8 @@ def schedule_audit(payload):
                 amount, claimed = Decimal(row["amount"]), Decimal(row["extension"])
             elif row["basis"] == "quantity":
                 fields = ("quantity", "unit_price", "extension")
+                if row["amount"] != "":
+                    errors.append({"section": "supplemental", "index": i, "error": "quantity charge amount must be blank"}); continue
                 if not _valid_decimals(row, fields) or not isinstance(row["unit"], str) or not _UNIT.fullmatch(row["unit"]):
                     errors.append({"section": "supplemental", "index": i, "error": "quantity charges require decimal quantity, unit price, extension, and a simple unit token"}); continue
                 if row["rate_unit"] != f"USD/{row['unit']}":

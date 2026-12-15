@@ -27,6 +27,9 @@ class ScheduleAuditTests(unittest.TestCase):
         self.assertIn("rate_unit", schema["properties"]["draft_lines"]["items"]["properties"])
         self.assertNotIn("reason", schema["properties"]["draft_lines"]["items"]["required"])
         self.assertEqual(schema["properties"]["draft_lines"]["items"]["properties"]["unit_price"]["pattern"], r"^(?:0|[1-9][0-9]*)(?:\.[0-9]{1,30})?$")
+        self.assertIn(r"\S", schema["properties"]["draft_lines"]["items"]["properties"]["source"]["pattern"])
+        excluded_schema = schema["properties"]["draft_lines"]["items"]["allOf"][0]["then"]["properties"]
+        self.assertIn(r"\S", excluded_schema["reason"]["pattern"])
 
     def test_recalculates_base_and_independent_condition_measurement(self):
         result = schedule_audit(payload())
@@ -147,11 +150,25 @@ class ScheduleAuditTests(unittest.TestCase):
         data["draft_lines"][0].update(status="excluded", extension="0", reason="Explicit exclusion", quantity={"bad": "type"})
         result = schedule_audit(data)
         self.assertFalse(result["ok"])
-        data = payload()
-        data["conditions"] = []
-        data["supplemental"] = [{"charge_id": "x", "basis": "quantity", "amount": {}, "quantity": "1", "unit": "ea", "unit_price": "2", "rate_unit": "USD/ea", "extension": "2", "source": "src", "evidence": "quote"}]
-        result = schedule_audit(data)
-        self.assertFalse(result["ok"])
+        for amount, expected_error in (({}, "all supplemental fields must be strings"), ("123", "quantity charge amount must be blank")):
+            data = payload()
+            data["conditions"] = []
+            data["supplemental"] = [{"charge_id": "x", "basis": "quantity", "amount": amount, "quantity": "1", "unit": "ea", "unit_price": "2", "rate_unit": "USD/ea", "extension": "2", "source": "src", "evidence": "quote"}]
+            data["submitted_total"] = "62"
+            result = schedule_audit(data)
+            self.assertFalse(result["ok"])
+            self.assertTrue(any(expected_error in error["error"] for error in result["errors"]))
+
+    def test_excluded_rows_must_keep_decimal_fields_schema_valid(self):
+        for field, value in (("quantity", "garbage"), ("unit_price", "-1")):
+            data = payload()
+            data["conditions"] = []
+            data["draft_lines"][0].update(status="excluded", extension="0", reason="Out of scope")
+            data["draft_lines"][0][field] = value
+            data["submitted_total"] = "0"
+            result = schedule_audit(data)
+            self.assertFalse(result["ok"])
+            self.assertTrue(any(field in error["error"] for error in result["errors"]))
 
 
 if __name__ == "__main__":
