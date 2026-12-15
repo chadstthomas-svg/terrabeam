@@ -62,6 +62,14 @@ class ScheduleAuditTests(unittest.TestCase):
         self.assertIsNone(result["computed_total"])
         self.assertTrue(any("priced, accounted component" in error["error"] for error in result["errors"]))
 
+    def test_charge_ids_cannot_collide_with_base_line_ids(self):
+        data = payload()
+        data["conditions"][0]["charge_id"] = "labor"
+        result = schedule_audit(data)
+        self.assertFalse(result["ok"])
+        self.assertIsNone(result["computed_total"])
+        self.assertTrue(any("duplicates a schedule line" in error["error"] for error in result["errors"]))
+
     def test_supplemental_fixed_and_quantity_pricing(self):
         data = payload()
         data["conditions"] = []
@@ -131,7 +139,7 @@ class ScheduleAuditTests(unittest.TestCase):
         data["conditions"].append(dict(data["conditions"][0]))
         result = schedule_audit(data)
         self.assertFalse(result["ok"])
-        self.assertTrue(any("duplicate charge_id" in e["error"] for e in result["errors"]))
+        self.assertTrue(any("duplicates a schedule line or another charge" in e["error"] for e in result["errors"]))
 
     def test_decimal_math_preserves_wide_values(self):
         data = payload()

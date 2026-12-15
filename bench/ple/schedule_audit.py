@@ -225,7 +225,9 @@ def schedule_audit(payload):
             if amount != claimed:
                 errors.append({"section": "draft_lines", "line_id": line_id, "error": "extension does not equal quantity times unit_price"})
 
-        seen_charges = set()
+        # Calculation identifiers share one namespace so consumers can use
+        # charge_id as a unique key across base and dependent calculations.
+        seen_charges = set(expected)
         for i, row in enumerate(payload["conditions"]):
             keys = {"charge_id", "component_line_id", "measured_quantity", "allowance", "unit", "rate", "rate_unit", "extension", "source", "evidence"}
             err = _validate_object(row, keys, keys)
@@ -235,7 +237,7 @@ def schedule_audit(payload):
             if not _valid_text_fields(row, ("charge_id", "component_line_id", "unit", "rate_unit", "source", "evidence")):
                 errors.append({"section": "conditions", "index": i, "error": "identifier, unit, source, and evidence must be non-empty strings"}); continue
             if charge_id in seen_charges:
-                errors.append({"section": "conditions", "index": i, "error": "duplicate charge_id"}); continue
+                errors.append({"section": "conditions", "index": i, "error": "charge_id duplicates a schedule line or another charge"}); continue
             seen_charges.add(charge_id)
             if row["component_line_id"] not in expected:
                 errors.append({"section": "conditions", "index": i, "error": "component_line_id must reference an expected schedule line"}); continue
@@ -264,7 +266,7 @@ def schedule_audit(payload):
                 errors.append({"section": "supplemental", "index": i, "error": "all supplemental fields must be strings"}); continue
             charge_id = row["charge_id"]
             if charge_id in seen_charges:
-                errors.append({"section": "supplemental", "index": i, "error": "duplicate charge_id"}); continue
+                errors.append({"section": "supplemental", "index": i, "error": "charge_id duplicates a schedule line or another charge"}); continue
             seen_charges.add(charge_id)
             if row["basis"] == "fixed":
                 if row["quantity"] != "" or row["unit"] != "USD" or row["unit_price"] != "" or row["rate_unit"] != "":
