@@ -13,10 +13,10 @@ MAX_DECIMAL_SCALE = 30
 MAX_RESULT_LENGTH = 2 * MAX_DECIMAL_LENGTH + 2 * MAX_DECIMAL_SCALE + len(str(MAX_ROWS)) + 1
 MAX_RESULT_SCALE = 2 * MAX_DECIMAL_SCALE
 _DECIMAL = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
-_DECIMAL_SCHEMA_PATTERN = r"^(?:0|[1-9][0-9]*)(?:\.[0-9]{1,30})?$"
-_RESULT_SCHEMA_PATTERN = rf"^(?:0|[1-9][0-9]*)(?:\.[0-9]{{1,{MAX_RESULT_SCALE}}})?$"
-_UNIT_SCHEMA_PATTERN = r"^[A-Za-z][A-Za-z0-9._-]{0,31}$"
-_RATE_UNIT_SCHEMA_PATTERN = r"^USD/[A-Za-z][A-Za-z0-9._-]{0,31}$"
+_DECIMAL_SCHEMA_PATTERN = r"^(?:0|[1-9][0-9]*)(?:\.[0-9]{1,30})?(?![\s\S])"
+_RESULT_SCHEMA_PATTERN = rf"^(?:0|[1-9][0-9]*)(?:\.[0-9]{{1,{MAX_RESULT_SCALE}}})?(?![\s\S])"
+_UNIT_SCHEMA_PATTERN = r"^[A-Za-z][A-Za-z0-9._-]{0,31}(?![\s\S])"
+_RATE_UNIT_SCHEMA_PATTERN = r"^USD/[A-Za-z][A-Za-z0-9._-]{0,31}(?![\s\S])"
 _UNIT = re.compile(r"[A-Za-z][A-Za-z0-9._-]{0,31}\Z")
 _PRECISION = 2 * MAX_DECIMAL_LENGTH + 2 * MAX_DECIMAL_SCALE + len(str(MAX_ROWS)) + 8
 _DECIMAL_SCHEMA = {"type": "string", "maxLength": MAX_DECIMAL_LENGTH, "pattern": _DECIMAL_SCHEMA_PATTERN,
@@ -78,7 +78,7 @@ def tool_schema():
                                 "if": {"properties": {"status": {"const": "excluded"}}},
                                 "then": {"required": ["reason"], "properties": {
                                     "reason": evidence,
-                                    "extension": {"type": "string", "pattern": rf"^0(?:\.0{{1,{MAX_RESULT_SCALE}}})?$"},
+                                    "extension": {"type": "string", "pattern": rf"^0(?:\.0{{1,{MAX_RESULT_SCALE}}})?(?![\s\S])"},
                                 }},
                             }, {
                                 "if": {"properties": {"status": {"const": "priced"}}},
@@ -239,6 +239,8 @@ def schedule_audit(payload):
             seen_charges.add(charge_id)
             if row["component_line_id"] not in expected:
                 errors.append({"section": "conditions", "index": i, "error": "component_line_id must reference an expected schedule line"}); continue
+            if row["component_line_id"] not in quantities:
+                errors.append({"section": "conditions", "index": i, "error": "conditional charge requires a priced, accounted component line"}); continue
             if not isinstance(row["unit"], str) or not _UNIT.fullmatch(row["unit"]) or row["rate_unit"] != f"USD/{row['unit']}":
                 errors.append({"section": "conditions", "index": i, "error": "condition unit must be simple and rate_unit must exactly match USD/<unit>"}); continue
             if not _valid_decimals(row, ("measured_quantity", "allowance", "rate", "extension")):
