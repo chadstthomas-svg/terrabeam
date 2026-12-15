@@ -10,9 +10,20 @@ import re
 MAX_ROWS = 200
 MAX_DECIMAL_LENGTH = 200
 MAX_DECIMAL_SCALE = 30
+MAX_RESULT_LENGTH = 2 * MAX_DECIMAL_LENGTH + 2 * MAX_DECIMAL_SCALE + len(str(MAX_ROWS)) + 1
+MAX_RESULT_SCALE = 2 * MAX_DECIMAL_SCALE
 _DECIMAL = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
+_DECIMAL_SCHEMA_PATTERN = r"^(?:0|[1-9][0-9]*)(?:\.[0-9]{1,30})?$"
+_RESULT_SCHEMA_PATTERN = rf"^(?:0|[1-9][0-9]*)(?:\.[0-9]{{1,{MAX_RESULT_SCALE}}})?$"
+_UNIT_SCHEMA_PATTERN = r"^[A-Za-z][A-Za-z0-9._-]{0,31}$"
+_RATE_UNIT_SCHEMA_PATTERN = r"^USD/[A-Za-z][A-Za-z0-9._-]{0,31}$"
 _UNIT = re.compile(r"[A-Za-z][A-Za-z0-9._-]{0,31}\Z")
 _PRECISION = 2 * MAX_DECIMAL_LENGTH + 2 * MAX_DECIMAL_SCALE + len(str(MAX_ROWS)) + 8
+_DECIMAL_SCHEMA = {"type": "string", "maxLength": MAX_DECIMAL_LENGTH, "pattern": _DECIMAL_SCHEMA_PATTERN,
+                   "description": "Unsigned plain decimal string, no exponent or separators, at most 30 fractional digits."}
+_RESULT_SCHEMA = {"type": "string", "maxLength": MAX_RESULT_LENGTH, "pattern": _RESULT_SCHEMA_PATTERN,
+                  "description": "Unsigned plain decimal result string, no exponent or separators."}
+_DECIMAL_OR_BLANK = {"anyOf": [_DECIMAL_SCHEMA, {"type": "string", "const": ""}]}
 
 
 def tool_schema():
@@ -28,23 +39,23 @@ def tool_schema():
     draft = {
         "line_id": {"type": "string", "minLength": 1},
         "status": {"type": "string", "enum": ["priced", "excluded"]},
-        "quantity": strval, "unit": strval, "unit_price": strval,
+        "quantity": _DECIMAL_SCHEMA, "unit": strval, "unit_price": _DECIMAL_SCHEMA,
         "rate_unit": {"type": "string", "description": "USD/<same unit>"},
-        "extension": strval, "source": evidence, "evidence": evidence,
+        "extension": _RESULT_SCHEMA, "source": evidence, "evidence": evidence,
         "reason": {"type": "string"},
     }
     condition = {
         "charge_id": {"type": "string", "minLength": 1},
         "component_line_id": {"type": "string", "minLength": 1},
-        "measured_quantity": strval, "allowance": strval, "unit": strval, "rate": strval,
-        "rate_unit": {"type": "string", "description": "USD/<same unit>"},
-        "extension": strval, "source": evidence, "evidence": evidence,
+        "measured_quantity": _DECIMAL_SCHEMA, "allowance": _DECIMAL_SCHEMA, "unit": {"type": "string", "pattern": _UNIT_SCHEMA_PATTERN}, "rate": _DECIMAL_SCHEMA,
+        "rate_unit": {"type": "string", "pattern": _RATE_UNIT_SCHEMA_PATTERN, "description": "USD/<same unit>"},
+        "extension": _RESULT_SCHEMA, "source": evidence, "evidence": evidence,
     }
     supplemental = {
         "charge_id": {"type": "string", "minLength": 1},
         "basis": {"type": "string", "enum": ["fixed", "quantity"]},
-        "amount": strval, "quantity": strval, "unit": strval,
-        "unit_price": strval, "rate_unit": {"type": "string", "description": "USD/<same unit>"}, "extension": strval,
+        "amount": _DECIMAL_OR_BLANK, "quantity": _DECIMAL_OR_BLANK, "unit": strval,
+        "unit_price": _DECIMAL_OR_BLANK, "rate_unit": {"type": "string", "description": "USD/<same unit>; blank for fixed charges"}, "extension": _RESULT_SCHEMA,
         "source": evidence, "evidence": evidence,
     }
     return {
@@ -57,10 +68,54 @@ def tool_schema():
                 "required": ["expected_lines", "draft_lines", "conditions", "supplemental", "submitted_total"],
                 "properties": {
                     "expected_lines": {"type": "array", "minItems": 1, "maxItems": MAX_ROWS, "items": {"type": "object", "additionalProperties": False, "required": list(expected), "properties": expected}},
-                    "draft_lines": {"type": "array", "maxItems": MAX_ROWS, "items": {"type": "object", "additionalProperties": False, "required": list(draft), "properties": draft}},
+                    "draft_lines": {
+                        "type": "array", "maxItems": MAX_ROWS,
+                        "items": {
+                            "type": "object", "additionalProperties": False,
+                            "required": [key for key in draft if key != "reason"],
+                            "properties": draft,
+                            "allOf": [{
+                                "if": {"properties": {"status": {"const": "excluded"}}},
+                                "then": {"required": ["reason"], "properties": {
+                                    "extension": {"type": "string", "pattern": rf"^0(?:\.0{{1,{MAX_RESULT_SCALE}}})?$"},
+                                }},
+                            }, {
+                                "if": {"properties": {"status": {"const": "priced"}}},
+                                "then": {"properties": {
+                                    "unit": {"type": "string", "pattern": _UNIT_SCHEMA_PATTERN},
+                                    "rate_unit": {"type": "string", "pattern": _RATE_UNIT_SCHEMA_PATTERN},
+                                }},
+                            }],
+                        },
+                    },
                     "conditions": {"type": "array", "maxItems": MAX_ROWS, "items": {"type": "object", "additionalProperties": False, "required": list(condition), "properties": condition}},
-                    "supplemental": {"type": "array", "maxItems": MAX_ROWS, "items": {"type": "object", "additionalProperties": False, "required": list(supplemental), "properties": supplemental}},
-                    "submitted_total": strval,
+                    "supplemental": {
+                        "type": "array", "maxItems": MAX_ROWS,
+                        "items": {
+                            "type": "object", "additionalProperties": False,
+                            "required": list(supplemental), "properties": supplemental,
+                            "allOf": [
+                                {
+                                    "if": {"properties": {"basis": {"const": "fixed"}}},
+                                    "then": {"properties": {
+                                        "amount": _DECIMAL_SCHEMA, "quantity": {"const": ""},
+                                        "unit": {"const": "USD"}, "unit_price": {"const": ""},
+                                        "rate_unit": {"const": ""},
+                                    }},
+                                },
+                                {
+                                    "if": {"properties": {"basis": {"const": "quantity"}}},
+                                    "then": {"properties": {
+                                        "amount": {"const": ""}, "quantity": _DECIMAL_SCHEMA,
+                                        "unit": {"type": "string", "pattern": _UNIT_SCHEMA_PATTERN},
+                                        "unit_price": _DECIMAL_SCHEMA,
+                                        "rate_unit": {"type": "string", "pattern": _RATE_UNIT_SCHEMA_PATTERN},
+                                    }},
+                                },
+                            ],
+                        },
+                    },
+                    "submitted_total": _RESULT_SCHEMA,
                 },
             },
         },
@@ -85,6 +140,8 @@ def schedule_audit(payload):
             return _failure(f"{key} must be an array")
         if len(payload[key]) > MAX_ROWS:
             return _failure(f"{key} must contain at most {MAX_ROWS} rows")
+    if not payload["expected_lines"]:
+        return _failure("expected_lines must contain at least 1 line")
     errors = []
     expected = {}
     for i, row in enumerate(payload["expected_lines"]):
@@ -113,16 +170,19 @@ def schedule_audit(payload):
             errors.append({"section": "draft_lines", "index": i, "error": "line_id is not in expected_lines"})
         if not all(isinstance(row[k], str) and row[k].strip() for k in ("source", "evidence")):
             errors.append({"section": "draft_lines", "index": i, "error": "source and evidence must be non-empty strings"})
+        if not isinstance(row["status"], str) or any(not isinstance(row[k], str) for k in ("quantity", "unit", "unit_price", "rate_unit", "extension")) or ("reason" in row and not isinstance(row["reason"], str)):
+            errors.append({"section": "draft_lines", "index": i, "error": "status, quantity, unit, unit_price, rate_unit, extension, and optional reason must be strings"}); continue
         if row["status"] not in ("priced", "excluded"):
             errors.append({"section": "draft_lines", "index": i, "error": "status must be priced or excluded"}); continue
         if row["status"] == "excluded":
             if not isinstance(row.get("reason"), str) or not row["reason"].strip():
                 errors.append({"section": "draft_lines", "index": i, "error": "excluded line requires an explicit reason"})
-            if _decimal_error(row.get("extension")) is not None or Decimal(row["extension"]) != 0:
+            if _decimal_error(row.get("extension"), MAX_RESULT_LENGTH, MAX_RESULT_SCALE) is not None or Decimal(row["extension"]) != 0:
                 errors.append({"section": "draft_lines", "index": i, "error": "excluded line extension must be zero"})
             continue
         for key in ("quantity", "unit_price", "extension"):
-            e = _decimal_error(row[key])
+            e = (_decimal_error(row[key], MAX_RESULT_LENGTH, MAX_RESULT_SCALE)
+                 if key == "extension" else _decimal_error(row[key]))
             if e:
                 errors.append({"section": "draft_lines", "index": i, "error": f"{key}: {e}"})
         if not isinstance(row["unit"], str) or not _UNIT.fullmatch(row["unit"]):
@@ -142,10 +202,10 @@ def schedule_audit(payload):
     calculations = []
     quantities = {}
     total = Decimal(0)
-    with localcontext(Context(prec=_PRECISION, Emin=-200, Emax=200)):
+    with localcontext(Context(prec=_PRECISION, Emin=-1000, Emax=1000)):
         for line_id in sorted(expected):
             row = draft_by_id.get(line_id)
-            if row and row.get("status") == "excluded" and isinstance(row.get("extension"), str) and _decimal_error(row["extension"]) is None and Decimal(row["extension"]) == 0:
+            if row and row.get("status") == "excluded" and isinstance(row.get("extension"), str) and _decimal_error(row["extension"], MAX_RESULT_LENGTH, MAX_RESULT_SCALE) is None and Decimal(row["extension"]) == 0:
                 calculations.append({"charge_id": line_id, "kind": "documented_exclusion", "amount": "0", "claimed_extension": "0", "matches": True, "reason": row.get("reason")})
                 continue
             if not row or row.get("status") != "priced" or not _valid_decimals(row, ("quantity", "unit_price", "extension")) or not isinstance(row.get("unit"), str) or not _UNIT.fullmatch(row["unit"]):
@@ -220,7 +280,7 @@ def schedule_audit(payload):
                 errors.append({"section": "supplemental", "charge_id": charge_id, "error": "extension does not match supplemental pricing"})
 
         submitted = payload["submitted_total"]
-        dec_error = _decimal_error(submitted)
+        dec_error = _decimal_error(submitted, MAX_RESULT_LENGTH, MAX_RESULT_SCALE)
         if dec_error:
             errors.append({"section": "total", "error": f"submitted_total: {dec_error}"})
         elif not errors and Decimal(submitted) != total:
@@ -248,14 +308,19 @@ def _valid_text_fields(row, keys):
 
 
 def _valid_decimals(row, keys):
-    return all(isinstance(row.get(key), str) and _decimal_error(row[key]) is None for key in keys)
+    return all(isinstance(row.get(key), str) and _decimal_error(
+        row[key], MAX_RESULT_LENGTH, MAX_RESULT_SCALE
+    ) is None for key in keys if key == "extension") and all(
+        isinstance(row.get(key), str) and _decimal_error(row[key]) is None
+        for key in keys if key != "extension"
+    )
 
 
-def _decimal_error(value):
-    if not isinstance(value, str) or len(value) > MAX_DECIMAL_LENGTH or not _DECIMAL.fullmatch(value):
+def _decimal_error(value, max_length=MAX_DECIMAL_LENGTH, max_scale=MAX_DECIMAL_SCALE):
+    if not isinstance(value, str) or len(value) > max_length or not _DECIMAL.fullmatch(value):
         return "must be an unsigned plain decimal string within the length limit"
-    if "." in value and len(value.rsplit(".", 1)[1]) > MAX_DECIMAL_SCALE:
-        return f"precision exceeds {MAX_DECIMAL_SCALE} fractional digits"
+    if "." in value and len(value.rsplit(".", 1)[1]) > max_scale:
+        return f"precision exceeds {max_scale} fractional digits"
     try:
         if not Decimal(value).is_finite():
             return "must be finite"
