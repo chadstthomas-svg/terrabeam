@@ -1,4 +1,5 @@
 import unittest
+import re
 
 from schedule_audit import schedule_audit, tool_schema
 
@@ -26,7 +27,8 @@ class ScheduleAuditTests(unittest.TestCase):
         self.assertEqual(schema["required"], ["expected_lines", "draft_lines", "conditions", "supplemental", "submitted_total"])
         self.assertIn("rate_unit", schema["properties"]["draft_lines"]["items"]["properties"])
         self.assertNotIn("reason", schema["properties"]["draft_lines"]["items"]["required"])
-        self.assertEqual(schema["properties"]["draft_lines"]["items"]["properties"]["unit_price"]["pattern"], r"^(?:0|[1-9][0-9]*)(?:\.[0-9]{1,30})?$")
+        decimal_pattern = schema["properties"]["draft_lines"]["items"]["properties"]["unit_price"]["pattern"]
+        self.assertIsNone(re.search(decimal_pattern, "70\n"))
         self.assertIn(r"\S", schema["properties"]["draft_lines"]["items"]["properties"]["source"]["pattern"])
         excluded_schema = schema["properties"]["draft_lines"]["items"]["allOf"][0]["then"]["properties"]
         self.assertIn(r"\S", excluded_schema["reason"]["pattern"])
@@ -50,6 +52,15 @@ class ScheduleAuditTests(unittest.TestCase):
         result = schedule_audit(data)
         self.assertTrue(result["ok"])
         self.assertEqual([c["amount"] for c in result["calculations"][1:]], ["0", "10"])
+
+    def test_condition_requires_a_priced_accounted_component(self):
+        data = payload()
+        data["draft_lines"][0].update(status="excluded", extension="0", reason="Explicitly excluded")
+        data["submitted_total"] = "10"
+        result = schedule_audit(data)
+        self.assertFalse(result["ok"])
+        self.assertIsNone(result["computed_total"])
+        self.assertTrue(any("priced, accounted component" in error["error"] for error in result["errors"]))
 
     def test_supplemental_fixed_and_quantity_pricing(self):
         data = payload()
@@ -104,6 +115,11 @@ class ScheduleAuditTests(unittest.TestCase):
         result = schedule_audit(data)
         self.assertFalse(result["ok"])
         self.assertIsNone(result["computed_total"])
+        data = payload()
+        data["submitted_total"] = "70\n"
+        result = schedule_audit(data)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("submitted_total" in error["error"] for error in result["errors"]))
 
     def test_duplicate_and_unexpected_rows_are_errors(self):
         data = payload()
