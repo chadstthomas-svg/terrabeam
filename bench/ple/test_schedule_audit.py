@@ -25,6 +25,8 @@ class ScheduleAuditTests(unittest.TestCase):
         self.assertFalse(schema["additionalProperties"])
         self.assertEqual(schema["required"], ["expected_lines", "draft_lines", "conditions", "supplemental", "submitted_total"])
         self.assertIn("rate_unit", schema["properties"]["draft_lines"]["items"]["properties"])
+        self.assertNotIn("reason", schema["properties"]["draft_lines"]["items"]["required"])
+        self.assertEqual(schema["properties"]["draft_lines"]["items"]["properties"]["unit_price"]["pattern"], r"^(?:0|[1-9][0-9]*)(?:\.[0-9]{1,30})?$")
 
     def test_recalculates_base_and_independent_condition_measurement(self):
         result = schedule_audit(payload())
@@ -120,6 +122,36 @@ class ScheduleAuditTests(unittest.TestCase):
         result = schedule_audit(data)
         self.assertTrue(result["ok"])
         self.assertEqual(result["computed_total"], str((10**50 - 1) ** 2))
+
+    def test_maximum_decimal_inputs_do_not_overflow_decimal_context(self):
+        data = payload()
+        data["conditions"] = []
+        operand = "9" * 200
+        product = str((10**200 - 1) ** 2)
+        data["draft_lines"][0].update(quantity=operand, unit_price=operand, extension=product)
+        data["submitted_total"] = product
+        result = schedule_audit(data)
+        self.assertTrue(result["ok"], result["errors"])
+        self.assertEqual(result["computed_total"], product)
+
+    def test_empty_expected_schedule_is_rejected_by_runtime(self):
+        data = payload()
+        data.update(expected_lines=[], draft_lines=[], conditions=[], supplemental=[], submitted_total="0")
+        result = schedule_audit(data)
+        self.assertFalse(result["ok"])
+        self.assertIsNone(result["computed_total"])
+        self.assertIn("at least 1", result["errors"][0]["error"])
+
+    def test_ignored_fields_still_require_declared_string_types(self):
+        data = payload()
+        data["draft_lines"][0].update(status="excluded", extension="0", reason="Explicit exclusion", quantity={"bad": "type"})
+        result = schedule_audit(data)
+        self.assertFalse(result["ok"])
+        data = payload()
+        data["conditions"] = []
+        data["supplemental"] = [{"charge_id": "x", "basis": "quantity", "amount": {}, "quantity": "1", "unit": "ea", "unit_price": "2", "rate_unit": "USD/ea", "extension": "2", "source": "src", "evidence": "quote"}]
+        result = schedule_audit(data)
+        self.assertFalse(result["ok"])
 
 
 if __name__ == "__main__":
