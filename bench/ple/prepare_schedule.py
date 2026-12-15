@@ -15,6 +15,10 @@ def generate(src, dst):
     path = dst / "serve.py"
     text = path.read_text()
     changes = [
+        ("messages=wire_messages(marked(messages), self.session.instruction, self.observations),",
+         """messages=wire_messages(marked(messages),
+              messages[-1]["content"] if getattr(self, "schedule_extract", False)
+              else self.session.instruction, self.observations),"""),
         ("import progress", "import progress\nimport schedule_review"),
         ("self.progress = progress.Progress()", """self.progress = progress.Progress()
     self.schedule_checked = False

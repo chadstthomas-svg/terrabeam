@@ -78,3 +78,11 @@ deadline the harness keeps the draft. Logs distinguish computed, unresolved,
 incomplete and skipped checks. Both extractions are model supplied. An item
 missing from both, an invented quote or a mistaken reading of a drawing can
 survive this check. Scores must be measured on the final submitted files.
+
+Extraction uses a separate system message and treats the original assignment
+as reference data. One explicitly labeled JSON fence may be surrounded by
+prose without competing arrays or objects. Invalid JSON or a wrong top-level
+type gets at most one new attempt per stage while time permits. Truncated
+responses and tool calls fail closed. If extraction fails, the harness retains
+the existing draft. Logs include stage, attempt, length, fence count and error
+offset without copying response text.
