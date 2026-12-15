@@ -192,6 +192,19 @@ pub struct Ledger {
     sessions: Mutex<Vec<(String, Arc<Mutex<Sess>>)>>,
 }
 
+fn take_unique_units_by_text(
+    ranked: Vec<(f32, u64)>,
+    limit: usize,
+    mut unit_text: impl FnMut(u64) -> String,
+) -> Vec<(f32, u64)> {
+    let mut seen = HashSet::new();
+    ranked
+        .into_iter()
+        .filter(|&(_, unit)| seen.insert(unit_text(unit)))
+        .take(limit)
+        .collect()
+}
+
 /// The turns of a request the ledger indexes: user and assistant messages before the last user message (the question),
 /// as (role, message index, text). System and tool messages are left out.
 pub fn turns_borrowed<'a>(msgs: &'a [Value], last_user: usize) -> Vec<(Role, u32, Cow<'a, str>)> {
@@ -648,6 +661,21 @@ impl Ledger {
 
     /// [`Ledger::recall_with`] taking borrowed `Cow` turns from [`conversation_borrowed`] to avoid cloning prefix strings.
     pub fn recall_with_borrowed(&self, key: &str, turns: &[(Role, u32, Cow<'_, str>)], messages: u32, question: &str, k: usize, evidence: bool) -> Recall {
+        self.recall_scoped(key, turns, messages, question, k, evidence, None)
+    }
+
+    /// Tool archives contain observations, never user assertions or superseding corrections.
+    pub fn recall_scoped(
+        &self,
+        key: &str,
+        turns: &[(Role, u32, Cow<'_, str>)],
+        messages: u32,
+        question: &str,
+        k: usize,
+        evidence: bool,
+        focus: Option<&[String]>,
+    ) -> Recall {
+        let evidence = evidence && focus.is_none();
         let sess = self.session(key);
         // a session whose indexing panicked part-way is rebuilt from scratch, not used half-indexed
         let mut s = sess.lock().unwrap_or_else(|p| {
@@ -670,7 +698,14 @@ impl Ledger {
             return out;
         }
         let doc = turns.last().is_some_and(|t| t.0 == Role::Doc);
-        out.hits = self.search(&s, question, if doc { self.cfg.k_doc } else { k }, if doc { self.cfg.hops } else { 1 }, doc);
+        out.hits = self.search(
+            &s,
+            question,
+            if doc { self.cfg.k_doc } else { k },
+            if doc { self.cfg.hops } else { 1 },
+            doc,
+            focus,
+        );
         if evidence {
             out.facts = s.ev.answer(question, messages);
         }
@@ -678,9 +713,55 @@ impl Ledger {
         out
     }
 
-    fn search(&self, s: &Sess, question: &str, k: usize, hops: usize, doc: bool) -> Vec<Excerpt> {
+    fn search(
+        &self,
+        s: &Sess,
+        question: &str,
+        k: usize,
+        hops: usize,
+        doc: bool,
+        focus: Option<&[String]>,
+    ) -> Vec<Excerpt> {
         let mut a = memindex::analyzer();
-        let subs = entity_queries(sub_questions(question));
+        // Reserve one lane for the assignment. Raw scores from unrelated queries are not comparable.
+        let subs = if let Some(parts) = focus {
+            std::iter::once(question.to_owned())
+                .chain(
+                    parts
+                        .iter()
+                        .filter(|p| !p.trim().is_empty())
+                        .take(3)
+                        .cloned(),
+                )
+                .collect()
+        } else {
+            entity_queries(sub_questions(question))
+        };
+        let mut lanes = Vec::new();
+        // Numeric rows are easy for a prose reranker to miss. Keep a lexical price-table
+        // candidate for cost work, using the active search terms, never a task-specific key.
+        let pricing = question.split(|c: char| !c.is_alphabetic()).any(|w| {
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "price" | "pricing" | "cost" | "subtotal" | "budget" | "prices" | "costs"
+            )
+        });
+        if k >= 3 && pricing && focus.is_some() && subs.len() > 1 && !doc {
+            let terms = memindex::terms(&mut a, &subs[1]);
+            let rows = s.ix.bm25(&terms, CAND, |d| {
+                let t = s.text(&s.chunks[d as usize]);
+                t.lines()
+                    .filter(|line| {
+                        line.contains(['$', '€', '£']) && line.chars().any(|c| c.is_ascii_digit())
+                    })
+                    .take(2)
+                    .count()
+                    == 2
+            });
+            if let Some(&(score, d)) = rows.first() {
+                lanes.push(vec![(score, unit(d, 0))]);
+            }
+        }
         let per = (k / subs.len()).max(2);
         let max_ord = s.next_sent.max(1) as f32;
         // in a document the cross-encoder judges single sentences: a planted fact inside a window of unrelated text scores
@@ -759,9 +840,29 @@ impl Ledger {
                     eprintln!("  #{i:<3} score {x:7.2} | {}", t.chars().take(150).collect::<String>());
                 }
             }
+            if focus.is_some() {
+                lanes.push(take_unique_units_by_text(ranked, k, |u| {
+                    s.unit_text(u, &doc_spans).trim().to_owned()
+                }));
+                continue;
+            }
             for (x, u) in ranked.into_iter().take(per) {
                 let e = best.entry(u).or_insert(f32::MIN);
                 *e = e.max(x);
+            }
+        }
+        if focus.is_some() {
+            // Round robin by rank. Repeated readings of identical rows cannot consume extra slots.
+            let mut seen = HashSet::new();
+            for rank in 0..k {
+                for lane in &lanes {
+                    if let Some(&(_, u)) = lane.get(rank) {
+                        let unit_text = s.unit_text(u, &doc_spans).trim().to_owned();
+                        if seen.insert(unit_text) {
+                            best.insert(u, 1.0 / seen.len() as f32);
+                        }
+                    }
+                }
             }
         }
         let mut sel: Vec<(f32, u64)> = best.into_iter().map(|(u, x)| (x, u)).collect();
@@ -782,7 +883,7 @@ impl Ledger {
         }
         // updates: for each selected user statement, a later restatement of it (BM25 over its words, later chunks only)
         let mut extra: Vec<(f32, u64)> = vec![];
-        if self.cfg.supersede != Supersede::Off {
+        if focus.is_none() && self.cfg.supersede != Supersede::Off {
             for &(x, u) in &sel {
                 let c = &s.chunks[unit_chunk(u) as usize];
                 if c.role != Role::User {
@@ -809,7 +910,7 @@ impl Ledger {
             .collect();
         hits.sort_by_key(|h| h.ord);
         // mark restatements among the selection (older -> newer)
-        if self.cfg.supersede != Supersede::Off {
+        if focus.is_none() && self.cfg.supersede != Supersede::Off {
             let sets: Vec<HashSet<String>> = hits.iter().map(|h| content_set(&mut a, &h.text)).collect();
             for j in 0..hits.len() {
                 for i in 0..j {
@@ -1113,6 +1214,169 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn focused_lanes_deduplicate_unit_text_before_top_k() {
+        let first_sentence = unit(7, 1);
+        let second_sentence = unit(7, 2);
+        let selected = take_unique_units_by_text(
+            vec![(3.0, first_sentence), (2.0, first_sentence), (1.0, second_sentence)],
+            2,
+            |u| match unit_sent(u) {
+                1 => "[source: file:0:hash]\nvalve,2,USD 9".to_owned(),
+                2 => "[source: file:1:hash]\nvalve,2,USD 9".to_owned(),
+                _ => String::new(),
+            },
+        );
+        assert_eq!(selected, vec![(3.0, first_sentence), (1.0, second_sentence)]);
+    }
+
+    #[test]
+    fn focused_recall_preserves_identical_rows_at_distinct_archive_positions() {
+        let l = Ledger::new(Cfg::default(), None, None);
+        let mut turns = (0..100)
+            .map(|i| {
+                (
+                    Role::User,
+                    i as u32,
+                    Cow::Owned(format!("balcony tomato gardening note number {i}")),
+                )
+            })
+            .collect::<Vec<_>>();
+        turns.extend([
+            "[source: abc:00000000:rowhash]\nbudget memo valve,2,USD 9",
+            "[source: abc:00000001:rowhash]\nbudget memo valve,2,USD 9",
+            "[source: abc:00000002:rowhash]\nbudget memo valve,2,USD 9",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, text)| (Role::User, (100 + i) as u32, Cow::Borrowed(*text))));
+        let r = l.recall_scoped(
+            "duplicate-row-archive",
+            &turns,
+            103,
+            "budget memo",
+            3,
+            false,
+            Some(&["budget memo".into()]),
+        );
+        let rows = r.hits.iter().filter(|h| h.text.contains("valve,2,USD 9")).count();
+        assert_eq!(rows, 3, "each source position is a distinct occurrence");
+    }
+
+    #[test]
+    fn tool_focus_reserves_slots_without_user_facts() {
+        let l = Ledger::new(Cfg::default(), None, None);
+        let turns = [
+            "budget memo schedule",
+            "budget memo forecast",
+            "valve diameter 15 mm",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (Role::User, i as u32, Cow::Borrowed(*t)))
+        .collect::<Vec<_>>();
+        let r = l.recall_scoped(
+            "tools",
+            &turns,
+            4,
+            "budget memo",
+            2,
+            true,
+            Some(&["valve diameter".into()]),
+        );
+        assert!(r.facts.is_empty());
+        assert_eq!(r.hits.len(), 2);
+        assert!(r.hits.iter().any(|h| h.turn == 2));
+        assert!(r.hits.iter().any(|h| h.turn != 2));
+    }
+
+    /// Offline ablation. Input and output may contain private tool results.
+    #[test]
+    #[ignore]
+    fn replay_tool_archive() {
+        use std::io::BufRead;
+        let aux = std::path::PathBuf::from(std::env::var("TB_AUX").unwrap());
+        let rev = |d: &str| {
+            std::fs::read_dir(aux.join(d))
+                .unwrap()
+                .flatten()
+                .next()
+                .unwrap()
+                .path()
+        };
+        let e = StaticEmbed::open(
+            &rev("sentence-transformers--static-retrieval-mrl-en-v1").join("0_StaticEmbedding"),
+            256,
+        )
+        .unwrap();
+        let x =
+            CrossEncoder::open_with(&rev("cross-encoder--ms-marco-MiniLM-L6-v2"), true, 8).unwrap();
+        let hybrid = Ledger::new(Cfg::default(), Some(Arc::new(e)), Some(Arc::new(x)));
+        let sparse = Ledger::new(Cfg::default(), None, None);
+        let input = std::fs::File::open(std::env::var("TB_REPLAY").unwrap()).unwrap();
+        for line in std::io::BufReader::new(input).lines() {
+            let v: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let q = v["question"].as_str().unwrap();
+            let focus: Vec<String> = serde_json::from_value(v["focus"].clone()).unwrap();
+            for (name, engine, archive, parts) in [
+                ("sparse", &sparse, "old", None),
+                ("hybrid", &hybrid, "old", None),
+                ("clean", &hybrid, "new", Some(&[][..])),
+                ("focused", &hybrid, "new", Some(focus.as_slice())),
+            ] {
+                let turns = v[archive]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| (Role::User, i as u32, Cow::Borrowed(t.as_str().unwrap())))
+                    .collect::<Vec<_>>();
+                let r = engine.recall_scoped(
+                    archive,
+                    &turns,
+                    turns.len() as u32 + 1,
+                    q,
+                    6,
+                    parts.is_none(),
+                    parts,
+                );
+                println!(
+                    "RESULT {}",
+                    json!({"id":v["id"], "mode":name, "ms":r.recall_ms,
+                    "hits":r.hits.iter().map(|h| &h.text).collect::<Vec<_>>(), "facts":r.facts})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pricing_focus_keeps_numeric_rows() {
+        let l = Ledger::new(Cfg::default(), None, None);
+        let rows = [
+            "pump installation manual",
+            "pump motor plans",
+            "pump inspection",
+            "pump  $12\nvalve  $24",
+            "cost report",
+        ];
+        let turns = rows
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (Role::User, i as u32, Cow::Borrowed(*t)))
+            .collect::<Vec<_>>();
+        let r = l.recall_scoped(
+            "price",
+            &turns,
+            6,
+            "cost report",
+            3,
+            true,
+            Some(&["pump".into()]),
+        );
+        assert!(r.hits.iter().any(|h| h.turn == 3));
+        assert!(r.hits.iter().any(|h| h.turn == 4));
+    }
 
     fn conv(n_filler: usize, facts: &[(usize, &str)]) -> Vec<Value> {
         let mut m = vec![json!({"role": "system", "content": "detailed thinking off"})];
