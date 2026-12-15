@@ -140,6 +140,10 @@ pub struct HarnessArgs {
     /// (default: the model manifest's harness.ledger, else off)
     #[arg(long, value_enum)]
     pub ledger: Option<ledger::Mode>,
+    /// Verified per-slot context tokens for complete tool archives. Set only on a
+    /// known upstream. Defaults to conservative 8192-token / 4096-output limits.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1024..=1048576))]
+    pub ledger_tool_context: Option<u32>,
     /// ledger excerpts per question [default: 6]
     #[arg(long)]
     pub ledger_k: Option<usize>,
@@ -349,6 +353,7 @@ pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)
         None => (None, vec![]),
     };
     let mut px = proxy::Px::new(upstream, eg, tables, format, k, model, mem);
+    px.ledger_tool_context = h.ledger_tool_context;
     let mut bs: Option<beamstore::BeamStore> = match &h.sql_catalog {
         Some(p) => Some(beamstore::BeamStore::open(p).map_err(|e| anyhow::anyhow!("open --sql-catalog {}: {e}", p.display()))?),
         None => None,

@@ -60,6 +60,7 @@ pub struct Px {
     pub tools: Vec<Value>,
     /// session ledger (long-conversation working memory), when on
     pub ledger: Option<Arc<ledger::Ledger>>,
+    pub ledger_tool_context: Option<u32>,
     /// per-session prefix-fingerprinted sticky cache of prior injected user turns so short and long multi-turn chats
     /// replay identical prefixes without cross-session eviction or cross-branch staleness
     pub sticky: Mutex<StickyCache>,
@@ -658,19 +659,20 @@ fn json_size_lower_bound(value: &Value) -> usize {
     }
 }
 
-fn archive_preflight_fits(v: &Value, output: usize) -> bool {
-    let prompt_budget = TOOL_ARCHIVE_MIN_CONTEXT
+fn archive_preflight_fits(v: &Value, output: usize, context: usize) -> bool {
+    let prompt_budget = context
         .saturating_sub(output)
         .saturating_sub(TOOL_ARCHIVE_OUTPUT_HEADROOM);
     let minimum_prompt = json_size_lower_bound(v).saturating_mul(5).saturating_add(7) / 8;
     minimum_prompt <= prompt_budget
 }
 
-fn tool_archive_fits(v: &Value, bounds: (usize, usize)) -> bool {
+fn tool_archive_fits(v: &Value, bounds: (usize, usize), configured: Option<u32>) -> bool {
+    let context = configured.map_or(TOOL_ARCHIVE_MIN_CONTEXT, |n| n as usize);
     let Some(output_cap) = explicit_output_cap(v) else {
         return false;
     };
-    if output_cap > TOOL_ARCHIVE_MAX_OUTPUT {
+    if configured.is_none() && output_cap > TOOL_ARCHIVE_MAX_OUTPUT {
         return false;
     }
     let choices = match v.get("n") {
@@ -683,7 +685,7 @@ fn tool_archive_fits(v: &Value, bounds: (usize, usize)) -> bool {
     let output = output_cap.saturating_mul(choices);
     // Large archives are rejected from the input's cheap size lower bound,
     // before cloning, escaping, wrapping, or serializing another full request.
-    if !archive_preflight_fits(v, output) {
+    if !archive_preflight_fits(v, output, context) {
         return false;
     }
     let mut final_request = v.clone();
@@ -698,17 +700,23 @@ fn tool_archive_fits(v: &Value, bounds: (usize, usize)) -> bool {
     };
     // Serialize the final prompt shape, including wrappers, client tool schemas,
     // and request options. Proxy-added enrichment and schemas are gated off below.
-    let estimated_prompt = request_bytes.len().saturating_mul(5).saturating_add(7) / 8;
+    // With an explicit context use a full token per serialized byte, plus
+    // the template reserve. Keep the legacy heuristic for unconfigured proxies.
+    let estimated_prompt = if configured.is_some() {
+        request_bytes.len()
+    } else {
+        request_bytes.len().saturating_mul(5).saturating_add(7) / 8
+    };
     estimated_prompt
         .saturating_add(output)
         .saturating_add(TOOL_ARCHIVE_OUTPUT_HEADROOM)
-        <= TOOL_ARCHIVE_MIN_CONTEXT
+        <= context
 }
 
 #[cfg(test)]
 fn small_complete_tool_archive(v: &Value, focus: Option<&[String]>) -> Option<(usize, usize)> {
     let bounds = complete_tool_archive(v, focus)?;
-    tool_archive_fits(v, bounds).then_some(bounds)
+    tool_archive_fits(v, bounds, None).then_some(bounds)
 }
 
 fn should_recall_ledger(text_bytes: usize, min_chars: usize, opted_tool_archive: bool) -> bool {
@@ -954,7 +962,7 @@ impl Px {
         Px {
             upstream, http: http_client(), eg, tables, format, k, model, served: None, mem, mem_k: 3, history: None, recorder: None,
             library_tool: false, toolset: Default::default(), max_steps: 6, harness: String::new(), cache: Mutex::new((HashMap::new(), VecDeque::new())),
-            max_body: 256 << 20, tools: vec![], ledger: None, sticky: Mutex::new(StickyCache::default()), kvdisk: None, window_cpt: WINDOW_CHARS_PER_TOKEN,
+            max_body: 256 << 20, tools: vec![], ledger: None, ledger_tool_context: None, sticky: Mutex::new(StickyCache::default()), kvdisk: None, window_cpt: WINDOW_CHARS_PER_TOKEN,
             beamstore: None, sql_verify: false,
         }
     }
@@ -1280,7 +1288,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         && px.tools.is_empty()
         && !sticky_has_injections;
     let tool_archive_bounds = if ledger_on && pass_through_isolated {
-        tool_archive_candidate.filter(|bounds| tool_archive_fits(&v, *bounds))
+        tool_archive_candidate.filter(|bounds| tool_archive_fits(&v, *bounds, px.ledger_tool_context))
     } else {
         None
     };
@@ -1951,6 +1959,24 @@ async fn run_loop(px: &Px, headers: &HeaderMap, v: &mut Value, fin: &mut Fin, me
 mod tests {
     use super::*;
 
+    #[test]
+    fn operator_budget_allows_long_reasoning_without_trusting_client_context() {
+        let mut v = small_tool_request();
+        v["max_tokens"] = json!(48_000);
+        v["ledger_tool_context"] = json!(196_608);
+        let bounds = complete_tool_archive(&v, Some(&[])).unwrap();
+        assert!(!tool_archive_fits(&v, bounds, None));
+        assert!(!tool_archive_fits(&v, bounds, Some(49_000)));
+        assert!(tool_archive_fits(&v, bounds, Some(196_608)));
+        v["n"] = json!(5);
+        assert!(!tool_archive_fits(&v, bounds, Some(196_608)));
+        v["n"] = json!(1);
+        v["tools"] = json!([{"description": "x".repeat(150_000)}]);
+        assert!(!tool_archive_fits(&v, bounds, Some(196_608)));
+        v.as_object_mut().unwrap().remove("max_tokens");
+        assert!(!tool_archive_fits(&v, bounds, Some(196_608)));
+    }
+
     fn small_tool_request() -> Value {
         json!({
             "max_tokens": 512,
@@ -2256,7 +2282,7 @@ mod tests {
         ));
         assert!(small_complete_tool_archive(&oversized, Some(&[])).is_none());
         assert!(
-            !archive_preflight_fits(&oversized, 512),
+            !archive_preflight_fits(&oversized, 512, TOOL_ARCHIVE_MIN_CONTEXT),
             "obviously oversized archives are rejected before wrapping"
         );
 
