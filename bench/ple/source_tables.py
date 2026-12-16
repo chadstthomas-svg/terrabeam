@@ -335,9 +335,8 @@ def plan_evidence(pages, filename):
                 if not re.search(r'\bmanhole\b', label, re.I):
                     continue
                 depth = Decimal(rim.replace(',', '')) - Decimal(out.replace(',', ''))
-                if depth > 0:
-                    evidence['structures'].append(dict(id=key, rim=rim, invert_out=out,
-                                                       depth_ft=str(depth), source=source))
+                evidence['structures'].append(dict(id=key, rim=rim, invert_out=out,
+                                                   depth_ft=str(depth), source=source))
         specs = evidence['specs']
         for diameter in re.findall(r'All manholes are (\d+(?:\.\d+)?)-foot inside diameter', text, re.I):
             specs.append(dict(kind='manhole', diameter_in=str(Decimal(diameter)*12), source=source))
@@ -383,7 +382,8 @@ def plan_checks(plan, rates, references):
     checks = []
     structures = plan['structures']
     diameters = {Decimal(s['diameter_in']) for s in plan['specs'] if s['kind']=='manhole'}
-    if structures and len(diameters)==1 and len({s['id'] for s in structures}) == len(structures):
+    if (structures and len(diameters)==1 and len({s['id'] for s in structures}) == len(structures)
+            and all(Decimal(s['depth_ft']) > 0 for s in structures)):
         matches = []
         for rate in rates:
             m = re.search(r'manhole, (\d+)-inch dia\., depth ≤ (\d+) ft', rate['description'], re.I)
