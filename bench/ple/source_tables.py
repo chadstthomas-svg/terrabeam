@@ -1,11 +1,63 @@
 """Read only assignment-named workbooks and local price schedules in the task sandbox."""
 import json
+import io
 import os
 import re
+import stat
+import subprocess
 import sys
+import tempfile
 import zipfile
 from decimal import Decimal
 from pathlib import Path
+
+MAX_FILE = 16_000_000
+MAX_PACKET = 48_000
+
+
+def read_source(root, path):
+    """Snapshot a regular file without following links in any path component."""
+    relative = path.relative_to(root)
+    if not relative.parts or any(p in (".", "..") for p in relative.parts):
+        raise ValueError("invalid source path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(root, flags)
+    try:
+        for part in relative.parts[:-1]:
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=directory)
+    finally:
+        os.close(directory)
+    with os.fdopen(fd, "rb") as f:
+        before = os.fstat(f.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_FILE:
+            raise ValueError("unsupported source file")
+        data = f.read(MAX_FILE + 1)
+        after = os.fstat(f.fileno())
+        if (len(data) > MAX_FILE or (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+            raise ValueError("source changed or exceeds size limit")
+        return data
+
+
+def schedule_references(text):
+    """Extract the jurisdiction and effective date cited by the named estimate."""
+    found = set()
+    for match in re.finditer(r"\b([A-Z][a-z]+(?: [A-Z][a-z]+){0,4}) Uniform Unit Cost Schedule\b", text):
+        date = re.search(r"\beffective(?:\s+date)?\s*[: ]\s*(\d{2}/\d{2}/\d{4})",
+                         text[match.end():match.end() + 160], re.I)
+        if date:
+            found.add((match[1].casefold(), date[1]))
+    return found
+
+
+def matches_schedule(text, identity):
+    normalized = re.sub(r"[^a-z0-9]+", " ", text.casefold())
+    jurisdiction, date = identity
+    return jurisdiction in normalized and "uniform unit cost schedule" in normalized and date in text
 
 
 def number(value):
@@ -17,22 +69,29 @@ def number(value):
 
 def section_rows(rows, section, source):
     """Require a bounded table, explicit section footer and matching carried sum."""
+    section_label = re.compile(rf"section\s+{re.escape(section)}\b(?!\.\d)", re.I)
     active = header = False
     found = {}
+    result = None
     for n, row in enumerate(rows, 1):
         cells = [str(c).strip() if c is not None else "" for c in row]
         if not any(cells):
             continue
         label = " ".join(cells[:2]).strip()
         if not active:
-            active = bool(re.match(rf"section\s+{re.escape(section)}\b", label, re.I))
+            if section_label.match(label):
+                if result is not None:
+                    raise ValueError("multiple section tables")
+                active = True
             continue
         if re.search(r"\bsubtotal\b", label, re.I):
-            if not re.search(rf"section\s+{re.escape(section)}\b", label, re.I):
+            if not section_label.search(label):
                 raise ValueError("unmatched section subtotal")
             if not found or len(cells) < 6 or Decimal(number(cells[5])) != sum(Decimal(r["amount"]) for r in found.values()):
                 raise ValueError("source subtotal mismatch")
-            return list(found.values())
+            result = list(found.values())
+            active = False
+            continue
         if not header:
             header = [x.lower() for x in cells[:6]] == [
                 "item", "description", "quantity", "unit", "unit price", "extended cost"]
@@ -50,29 +109,101 @@ def section_rows(rows, section, source):
                            source=f"{source}!{n}")
     if active:
         raise ValueError("missing section subtotal")
-    return []
+    return result or []
 
 
 def rates(text, section, source):
     lines = [s.strip() for s in text.splitlines() if s.strip()]
-    for i, item in enumerate(lines[:-3]):
+    for i, item in enumerate(lines):
         if not re.fullmatch(re.escape(section) + r"\.\d+", item):
             continue
+        if i + 3 >= len(lines):
+            raise ValueError("incomplete scoped rate row")
         description, unit, raw = lines[i+1:i+4]
-        if not re.fullmatch(r"[A-Za-z]{1,8}", unit):
-            continue
+        if (not description or len(description) > 2048 or len(raw) > 256
+                or not re.fullmatch(r"[A-Za-z]{1,8}", unit)):
+            raise ValueError("invalid scoped rate row")
         if re.match(r"^actual\b", raw, re.I):
             price = raw
         elif re.fullmatch(r"\$(?:\d+|\d{1,3}(?:,\d{3})+)\.\d{2}", raw):
             price = number(raw[1:].replace(",", ""))
         else:
-            continue
+            raise ValueError("invalid scoped rate price")
         yield dict(id=item, description=description, unit=unit, price=price, source=source)
+
+
+def pdf_worker(section, source, identity):
+    """Run the native PDF parser in a process with hard memory and CPU limits."""
+    import resource
+    for kind, limit in ((resource.RLIMIT_AS, 512 * 1024 * 1024),
+                        (resource.RLIMIT_CPU, 15), (resource.RLIMIT_FSIZE, 65536),
+                        (resource.RLIMIT_CORE, 0)):
+        _, hard = resource.getrlimit(kind)
+        if hard != resource.RLIM_INFINITY:
+            limit = min(limit, hard)
+        resource.setrlimit(kind, (limit, limit))
+    # Native parser diagnostics must not contaminate the JSON output.
+    output = os.dup(1)
+    with open(os.devnull, "wb") as sink:
+        os.dup2(sink.fileno(), 1)
+    data = sys.stdin.buffer.read(MAX_FILE + 1)
+    if len(data) > MAX_FILE:
+        raise ValueError("oversized PDF")
+    import pymupdf
+    rows, total_chars = [], 0
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
+        if not 1 <= len(doc) <= 200:
+            raise ValueError("unsupported PDF page count")
+        for n, page in enumerate(doc, 1):
+            text = page.get_text()
+            total_chars += len(text)
+            if len(text) > 1_000_000 or total_chars > 4_000_000:
+                raise ValueError("oversized PDF text")
+            if n == 1 and not matches_schedule(text, identity):
+                raise ValueError("PDF does not match the estimate's schedule reference")
+            for row in rates(text, section, f"{source} p{n}"):
+                if len(rows) >= 500:
+                    raise ValueError("too many rate rows")
+                rows.append(row)
+    encoded = json.dumps(rows, separators=(",", ":")).encode()
+    if len(encoded) > MAX_PACKET:
+        raise ValueError("oversized PDF rate packet")
+    with os.fdopen(output, "wb") as f:
+        f.write(encoded)
+
+
+def pdf_rates(data, section, source, identity):
+    # A bounded output file also limits diagnostics from native code. The parent
+    # never parses the PDF and only reads a bounded JSON result.
+    script = globals().get("__file__")
+    if script and not script.startswith("<"):
+        command = [sys.executable, "-I", str(Path(script).resolve())]
+    else:
+        # The task harness executes this module with `python -I -c <source>`.
+        try:
+            source_code = sys.orig_argv[sys.orig_argv.index("-c") + 1]
+        except (AttributeError, ValueError, IndexError) as exc:
+            raise ValueError("cannot start isolated PDF parser") from exc
+        command = [sys.executable, "-I", "-c", source_code]
+    with tempfile.TemporaryFile() as out:
+        try:
+            proc = subprocess.run(
+                [*command, "--pdf-worker", section, source, json.dumps(identity)], input=data, stdout=out,
+                stderr=subprocess.DEVNULL, timeout=20, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("price schedule exceeded processing time") from exc
+        if proc.returncode:
+            raise ValueError("invalid, mismatched, or oversized price schedule")
+        out.seek(0)
+        encoded = out.read(MAX_PACKET + 1)
+    if len(encoded) > MAX_PACKET:
+        raise ValueError("oversized PDF rate packet")
+    return json.loads(encoded)
 
 
 def extract(root, instruction):
     import openpyxl
-    sections = set(re.findall(r"\bsection\s+(\d+)\b", instruction, re.I))
+    sections = set(re.findall(r"\bsection\s+(\d+)\b(?!\.\d)", instruction, re.I))
     if len(sections) != 1:
         raise ValueError("one numbered section required")
     section = sections.pop()
@@ -81,8 +212,6 @@ def extract(root, instruction):
         dirs[:] = [d for d in dirs if not d.startswith(".")]
         for filename in files:
             p = Path(parent) / filename
-            if p.is_symlink() or not p.is_file() or p.stat().st_size > 16000000:
-                continue
             if p.suffix.lower() == ".xlsx" and re.search(
                     r"(?<!\w)" + re.escape(p.stem) + r"(?!\w)", instruction, re.I):
                 books.append(p)
@@ -91,37 +220,48 @@ def extract(root, instruction):
                 pdfs.append(p)
     if not 1 <= len(books) <= 8 or len(pdfs) != 1:
         raise ValueError("ambiguous or missing sources")
+    named_pdfs = {name.casefold() for name in re.findall(r"[\w.-]+\.pdf\b", instruction, re.I)}
+    if named_pdfs and pdfs[0].name.casefold() not in named_pdfs:
+        raise ValueError("PDF does not match the named schedule")
     result = dict(section=section, inventory=[], references=[], rates=[])
+    identities = set()
     for p in sorted(books):
-        with zipfile.ZipFile(p) as z:
+        data = read_source(root, p)
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
             if sum(x.file_size for x in z.infolist()) > 32000000:
                 raise ValueError("oversized workbook")
-        book = openpyxl.load_workbook(p, data_only=True, read_only=True, keep_links=False)
+        book = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True, keep_links=False)
+        book_refs, book_inventory = set(), False
         try:
             for sheet in book:
                 if not sheet.max_row or sheet.max_row > 2000 or not sheet.max_column or sheet.max_column > 80:
                     raise ValueError("unsupported sheet dimensions")
                 source = f"{p.name}/{sheet.title}"
                 rows = list(sheet.values)
+                for row in rows:
+                    for cell in row:
+                        if isinstance(cell, str):
+                            book_refs.update(schedule_references(cell))
                 items = section_rows(rows, section, source)
                 if items:
                     if result["inventory"]:
                         raise ValueError("multiple source tables")
                     result["inventory"] = items
+                    book_inventory = True
                 if re.search(r"\b(schedule|summary)\b", sheet.title, re.I):
                     for i,row in enumerate(rows,1):
                         if any(isinstance(x,(int,float)) for x in row) or str(row[0]).lower() in ("reach","item"):
                             result["references"].append([f"{source}!{i}", *row])
         finally:
             book.close()
+        if book_inventory:
+            identities.update(book_refs)
     if not result["inventory"]:
         raise ValueError("no complete source table")
-    import fitz
-    with fitz.open(pdfs[0]) as doc:
-        if len(doc) > 200:
-            raise ValueError("oversized schedule")
-        for n,page in enumerate(doc,1):
-            result["rates"].extend(rates(page.get_text(), section, f"{pdfs[0].name} p{n}"))
+    if len(identities) != 1:
+        raise ValueError("missing or ambiguous schedule reference in estimate")
+    result["rates"] = pdf_rates(read_source(root, pdfs[0]), section, pdfs[0].name,
+                                next(iter(identities)))
     ids = [r["id"] for r in result["rates"]]
     if not ids or len(ids) != len(set(ids)):
         raise ValueError("ambiguous or missing published prices")
@@ -129,8 +269,11 @@ def extract(root, instruction):
 
 
 if __name__ == "__main__":
-    data = extract(Path.cwd(), json.loads(sys.stdin.read()))
-    output = json.dumps(data, separators=(",", ":"), default=str)
-    if len(output) > 48000:
-        raise ValueError("oversized source packet")
-    print(output)
+    if len(sys.argv) > 1 and sys.argv[1] == "--pdf-worker":
+        pdf_worker(sys.argv[2], sys.argv[3], json.loads(sys.argv[4]))
+    else:
+        data = extract(Path.cwd(), json.loads(sys.stdin.read()))
+        output = json.dumps(data, separators=(",", ":"), default=str)
+        if len(output) > MAX_PACKET:
+            raise ValueError("oversized source packet")
+        print(output)
