@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 from pathlib import Path
 
 MAX_FILE = 16_000_000
@@ -56,10 +56,11 @@ def schedule_references(text):
     pattern = r"\b([a-z][a-z'-]*(?:[ \t]+[a-z][a-z'-]*){0,5})[ \t]+Uniform Unit Cost Schedule\b"
     for match in re.finditer(pattern, text, re.I):
         words = match[1].casefold().split()
-        markers = {"per", "the", "with", "by", "of", "in", "for"}
+        markers = {"per", "the", "with", "by", "in", "for"}
         start = max((i for i, word in enumerate(words) if word in markers), default=-1)
         words = words[start + 1:]
-        if not words or words[-1] not in {"county", "city", "parish", "state", "district", "municipality"}:
+        named_place = len(words) >= 3 and words[0] in {"state", "city", "district"} and words[1] == "of"
+        if not named_place and (not words or words[-1] not in {"county", "city", "parish", "state", "district", "municipality"}):
             continue
         date = schedule_date(text[match.end():match.end() + 160])
         if date:
@@ -81,6 +82,26 @@ def matches_schedule(text, identity):
     effective = schedule_date(text[title.end():title.end() + 200])
     dates = set(re.findall(r"\beffective(?:\s+date)?\s*:?\s*(\d{2}/\d{2}/\d{4})", text, re.I))
     return parsed_jurisdiction == jurisdiction and effective == date and dates == {date}
+
+
+def sheet_schedule_references(rows):
+    """Pair a title only with an adjacent, explicit effective-date cell."""
+    refs = set()
+    title_end = re.compile(r"\bUniform Unit Cost Schedule(?:\s+for Bonding of Subdivision Improvements)?\s*[,;:]?\s*$", re.I)
+    date_cell = re.compile(r"\s*effective(?:\s+date)?\s*:?\s*\d{2}/\d{2}/\d{4}\s*", re.I)
+    for i, row in enumerate(rows):
+        for j, cell in enumerate(row):
+            if not isinstance(cell, str):
+                continue
+            refs.update(schedule_references(cell))
+            if len(cell) > 256 or not title_end.search(cell):
+                continue
+            neighbors = [row[j + 1] if j + 1 < len(row) else None,
+                         rows[i + 1][j] if i + 1 < len(rows) and j < len(rows[i + 1]) else None]
+            for neighbor in neighbors:
+                if isinstance(neighbor, str) and len(neighbor) <= 100 and date_cell.fullmatch(neighbor):
+                    refs.update(schedule_references(cell + " " + neighbor))
+    return refs
 
 
 def number(value):
@@ -127,8 +148,16 @@ def section_rows(rows, section, source):
         if (not re.fullmatch(re.escape(section) + r"\.\d+", item)
                 or item in found or not description or not unit or len(found) >= 100):
             raise ValueError("ambiguous schedule row")
-        found[item] = dict(id=item, description=description, quantity=number(qty),
-                           unit=unit, price=number(price), amount=number(amount),
+        qty, price, amount = number(qty), number(price), number(amount)
+        with localcontext() as ctx:
+            ctx.prec = 64
+            extension = Decimal(qty) * Decimal(price)
+            rounded = {extension, extension.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+                       extension.quantize(Decimal("1"), rounding=ROUND_HALF_UP)}
+            if Decimal(amount) not in rounded:
+                raise ValueError("source line extension mismatch")
+        found[item] = dict(id=item, description=description, quantity=qty,
+                           unit=unit, price=price, amount=amount,
                            source=f"{source}!{n}")
     if active:
         raise ValueError("missing section subtotal")
@@ -185,7 +214,7 @@ def worker_write(output, value):
 def pdf_worker(section, source, identity):
     output, data = worker_setup()
     import pymupdf
-    rows, total_chars = [], 0
+    rows, total_chars, identified = [], 0, False
     with pymupdf.open(stream=data, filetype="pdf") as doc:
         if not 1 <= len(doc) <= 200:
             raise ValueError("unsupported PDF page count")
@@ -194,12 +223,18 @@ def pdf_worker(section, source, identity):
             total_chars += len(text)
             if len(text) > 1_000_000 or total_chars > 4_000_000:
                 raise ValueError("oversized PDF text")
-            if n == 1 and not matches_schedule(text, identity):
-                raise ValueError("PDF does not match the estimate's schedule reference")
+            if n <= 5:
+                title = re.search(r"(?im)^([^\n]{0,100}?)\buniform\s+unit\s+cost\s+schedule\b", text)
+                if title and schedule_date(text[title.end():title.end() + 200]):
+                    if not matches_schedule(text, identity):
+                        raise ValueError("PDF does not match the estimate's schedule reference")
+                    identified = True
             for row in rates(text, section, f"{source} p{n}"):
                 if len(rows) >= 500:
                     raise ValueError("too many rate rows")
                 rows.append(row)
+    if not identified:
+        raise ValueError("PDF schedule identity missing from front matter")
     worker_write(output, rows)
 
 
@@ -224,10 +259,7 @@ def workbook_worker(section, filename):
                 raise ValueError("too many workbook cells")
             source = f"{filename}/{sheet.title}"
             rows = list(sheet.values)
-            for row in rows:
-                for cell in row:
-                    if isinstance(cell, str):
-                        book_refs.update(schedule_references(cell))
+            book_refs.update(sheet_schedule_references(rows))
             items = section_rows(rows, section, source)
             if items:
                 if result["inventory"]:
