@@ -17,6 +17,88 @@ _ACTIONS = {"keep", "flag", "replace", "add", "exclude"}
 _BOND_KEYS = {"bond_base", "bond_factor", "bond_increment", "bond"}
 _RESERVED_IDS = {"__subtotal__", "__bond__"}
 
+_KINDS = {
+    "manhole": r"\bmanholes?\b",
+    "access ramp": r"\b(?:access|curb|pedestrian)\s+ramps?\b",
+    "curb inlet": r"\bcurb\s+inlets?\b",
+    "pipe": r"\b(?:pipes?|RCP)\b",
+}
+_MATERIALS = {
+    "aggregate": r"\baggregate\b",
+    "asphalt": r"\basphalt\b",
+    "RCP": r"\b(?:RCP|reinforced\s+concrete\s+pipe)\b",
+}
+_UNIT_GROUPS = {
+    "each": {"ea", "each", "each.", "unit", "units", "count", "no", "no."},
+    "length": {"ft", "lf", "lin ft", "linear ft", "m", "lm", "linear m", "lin m"},
+    "area": {"sf", "sq ft", "ft2", "ft²", "sy", "sq yd", "yd2", "yd²", "m2", "m²", "sq m"},
+    "volume": {"cy", "cu yd", "yd3", "yd³", "m3", "m³", "cu m", "cf", "cu ft"},
+    "weight": {"ton", "tons", "tonne", "tonnes", "lb", "lbs", "kg", "t"},
+}
+
+
+def _matches(patterns, description):
+    return {name for name, pattern in patterns.items() if re.search(pattern, description, re.I)}
+
+
+def _specifications(specs):
+    """Index source facts. Conflicting facts for a kind remain ambiguous."""
+    if specs is None:
+        return {}
+    if not isinstance(specs, list) or len(specs) > MAX_ROWS:
+        raise ValueError("specs must be a bounded list")
+    by_kind = {}
+    for spec in specs:
+        if (not isinstance(spec, dict) or not {"kind", "source"} <= set(spec)
+                or set(spec) - {"kind", "source", "material", "diameter_in", "type"}):
+            raise ValueError("invalid specification fields")
+        _text(spec["source"])
+        kind = spec["kind"]
+        if not isinstance(kind, str) or kind not in _KINDS:
+            raise ValueError("invalid specification kind")
+        material = spec.get("material", "")
+        if not isinstance(material, str) or material.lower() not in {"", "aggregate", "asphalt", "rcp"}:
+            raise ValueError("invalid specification material")
+        diameter = spec.get("diameter_in", "")
+        if diameter != "":
+            diameter = _number(diameter)
+        else:
+            diameter = None
+        typ = spec.get("type", "")
+        if not isinstance(typ, str) or (typ and not re.fullmatch(r"[A-Za-z0-9]+", typ)):
+            raise ValueError("invalid specification type")
+        by_kind.setdefault(kind, set()).add((material.lower(), diameter, typ.lower()))
+    return by_kind
+
+
+def _compatible_rate(description, unit, specs):
+    """Check only facts that identify one kind and one source specification."""
+    kinds = _matches(_KINDS, description)
+    if len(kinds) != 1:
+        return
+    kind = next(iter(kinds))
+    candidates = specs.get(kind, set())
+    if len(candidates) != 1:
+        return
+    material, diameter, typ = next(iter(candidates))
+    rate_materials = {m.lower() for m in _matches(_MATERIALS, description)}
+    if material and len(rate_materials) == 1 and material not in rate_materials:
+        raise ValueError("rate material conflicts with source specification")
+    diameters = set()
+    for match in re.finditer(r'\b(\d+(?:\.\d+)?)\s*(?:[-–]\s*)?(?:inches\b|inch\b|in\b|["″])', description, re.I):
+        diameters.add(Decimal(match.group(1)))
+    if diameter is not None and len(diameters) == 1 and diameter not in diameters:
+        raise ValueError("rate diameter conflicts with source specification")
+    types = {m.lower() for m in re.findall(r"\btype\s+([A-Za-z0-9]+)\b", description, re.I)}
+    if typ and len(types) == 1 and typ not in types:
+        raise ValueError("rate type conflicts with source specification")
+    normalized = " ".join(unit.lower().split())
+    groups = {name for name, units in _UNIT_GROUPS.items() if normalized in units}
+    expected = {"manhole": {"each"}, "curb inlet": {"each"},
+                "pipe": {"length"}, "access ramp": {"each", "area"}}[kind]
+    if groups and not groups & expected:
+        raise ValueError("rate unit conflicts with source specification")
+
 
 def _number(value, *, result=False):
     """Parse bounded decimal strings without accepting floats or exponents."""
@@ -72,16 +154,23 @@ def _encode_frames(rows):
     return encode(rows) if rows else []
 
 
-def calculate(inventory, payload):
+def calculate(inventory, payload, specs=None):
     """Return exact subtotal, optional bond, and TDP frames for a reviewed schedule.
 
     Each inventory item must be accounted for exactly once. Additions use new
     IDs. Replace/add rows use quantity times price, or the sum of each measured
     excess above allowance times price. Keep/flag use the inventory amount.
-    A missing claim produces a preview subtotal with ok=false.
+    A missing claim produces a preview subtotal with ok=false. Optional specs
+    contain source facts by kind. For priced rows, rate_description identifies
+    the selected published rate for compatibility checks.
     """
     out = {"ok": False, "errors": [], "subtotal": None, "tdp": []}
     errors = out["errors"]
+    try:
+        specifications = _specifications(specs)
+    except ValueError as exc:
+        errors.append(f"specs: {exc}")
+        return out
     if not isinstance(inventory, list) or not 1 <= len(inventory) <= MAX_ROWS:
         errors.append(f"inventory must contain 1 to {MAX_ROWS} rows")
         return out
@@ -118,7 +207,7 @@ def calculate(inventory, payload):
     seen = set()
     encoded = []
     subtotal = Decimal(0)
-    allowed = {"id", "action", "reason", "source", "quantity", "unit", "price",
+    allowed = {"id", "action", "reason", "source", "quantity", "unit", "price", "rate_description",
                "measurements", "allowance"}
     required = {"id", "action", "reason", "source"}
     # The precision covers bounded products, sums, and bond multiplication.
@@ -157,6 +246,9 @@ def calculate(inventory, payload):
                     amount = Decimal(0)
                 else:
                     _text(row.get("unit"))
+                    if specifications:
+                        description = _text(row.get("rate_description"))
+                        _compatible_rate(description, row["unit"], specifications)
                     price = _number(row.get("price"))
                     if measurements:
                         if row.get("quantity", "") != "":

@@ -132,6 +132,47 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(result["tdp"], [])
         self.assertTrue(any("TDP encoding failed" in e for e in result["errors"]))
 
+    def test_source_specifications_check_priced_rows(self):
+        specs = [dict(kind="access ramp", material="asphalt", source="plan note"),
+                 dict(kind="pipe", material="RCP", diameter_in="60", source="profile"),
+                 dict(kind="curb inlet", type="G", source="detail")]
+        def run(description, unit, action="add", facts=specs):
+            rows = [row("a", "keep"), row("b", "keep")]
+            ident = "c" if action == "add" else "a"
+            priced = row(ident, action, quantity="1", unit=unit, price="5",
+                         rate_description=description)
+            if action == "replace":
+                rows[0] = priced
+            else:
+                rows.append(priced)
+            with patch.object(schedule, "_encode_frames", return_value=[]):
+                return schedule.calculate(inventory(), {"rows": rows,
+                    "subtotal": "27" if action == "add" else "17"}, specs=facts)
+        for description, unit in (("Aggregate access ramp", "ea"),
+                                  ("48-inch RCP pipe", "ft"),
+                                  ("Type H curb inlet", "ea"),
+                                  ("Type G curb inlet", "ft")):
+            for action in ("add", "replace"):
+                with self.subTest(description=description, action=action):
+                    result = run(description, unit, action)
+                    self.assertFalse(result["ok"])
+                    self.assertIsNone(result["subtotal"])
+                    self.assertTrue(any("conflicts" in e for e in result["errors"]))
+        for description, unit in (("Asphalt access ramp", "ea"),
+                                  ('60-inch RCP pipe', "ft"), ("Type G curb inlet", "ea")):
+            self.assertTrue(run(description, unit)["ok"])
+        ambiguous = specs + [dict(kind="access ramp", material="aggregate", source="other note")]
+        self.assertTrue(run("Aggregate access ramp", "ea", facts=ambiguous)["ok"])
+
+    def test_invalid_specifications_and_missing_rate_description(self):
+        data = {"rows": [row("a", "keep"), row("b", "keep"),
+                         row("c", "add", quantity="1", unit="ea", price="5")], "subtotal": "27"}
+        for specs in ({}, [{"kind": "pipe", "source": "plan", "diameter_in": "-1"}],
+                      [{"kind": "pipe", "source": "plan"}]):
+            result = schedule.calculate(inventory(), data, specs=specs)
+            self.assertFalse(result["ok"])
+            self.assertIsNone(result["subtotal"])
+
     def test_encoder_splits_large_frames_and_checks_returned_rows(self):
         rows = [{"row_id": str(i), "status": "keep", "amount": "1", "unit": "USD"}
                 for i in range(5)]
