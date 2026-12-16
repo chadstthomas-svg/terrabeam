@@ -73,6 +73,12 @@ class SourceTests(unittest.TestCase):
         self.assertFalse(matches_schedule("NORTH CLARK COUNTY UNIFORM UNIT COST SCHEDULE "
                                           "Effective 01/01/2026", identity))
         self.assertEqual(schedule_references("CLARK COUNTY UNIFORM UNIT COST SCHEDULE, EFFECTIVE 01/01/2026"), refs)
+        self.assertFalse(matches_schedule("Notice effective 01/01/2026.\n"
+                                          "CLARK COUNTY UNIFORM UNIT COST SCHEDULE\nEffective 01/01/2025", identity))
+        self.assertFalse(matches_schedule("CLARK COUNTY UNIFORM UNIT COST SCHEDULE Effective 01/01/2026\n"
+                                          "Other notice effective 01/01/2025", identity))
+        self.assertEqual(schedule_references("Clark County Uniform Unit Cost Schedule. "
+                                             "Prior contract effective 01/01/2026."), set())
 
     def test_named_schedule_with_spaces(self):
         with TemporaryDirectory() as tmp:

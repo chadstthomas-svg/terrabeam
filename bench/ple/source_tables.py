@@ -43,6 +43,13 @@ def read_source(root, path):
         return data
 
 
+def schedule_date(tail):
+    # The effective date must belong directly to this schedule title.
+    match = re.match(r"\s*(?:for\s+Bonding\s+of\s+Subdivision\s+Improvements\s*)?"
+                     r"[,;:–—-]?\s*effective(?:\s+date)?\s*:?\s*(\d{2}/\d{2}/\d{4})", tail, re.I)
+    return match[1] if match else None
+
+
 def schedule_references(text):
     """Extract the jurisdiction and effective date cited by the named estimate."""
     found = set()
@@ -54,10 +61,9 @@ def schedule_references(text):
         words = words[start + 1:]
         if not words or words[-1] not in {"county", "city", "parish", "state", "district", "municipality"}:
             continue
-        date = re.search(r"\beffective(?:\s+date)?\s*[: ]\s*(\d{2}/\d{2}/\d{4})",
-                         text[match.end():match.end() + 160], re.I)
+        date = schedule_date(text[match.end():match.end() + 160])
         if date:
-            found.add((" ".join(words), date[1]))
+            found.add((" ".join(words), date))
     return found
 
 
@@ -72,8 +78,9 @@ def matches_schedule(text, identity):
         prefix = preceding[-1].strip() if preceding else ""
     prefix = re.sub(r"\s+public\s+works$", "", prefix, flags=re.I)
     parsed_jurisdiction = " ".join(re.findall(r"[a-z0-9]+", prefix.casefold()))
-    effective = re.search(r"\beffective(?:\s+date)?\s*:?\s*(\d{2}/\d{2}/\d{4})", text, re.I)
-    return parsed_jurisdiction == jurisdiction and effective is not None and effective[1] == date
+    effective = schedule_date(text[title.end():title.end() + 200])
+    dates = set(re.findall(r"\beffective(?:\s+date)?\s*:?\s*(\d{2}/\d{2}/\d{4})", text, re.I))
+    return parsed_jurisdiction == jurisdiction and effective == date and dates == {date}
 
 
 def number(value):
