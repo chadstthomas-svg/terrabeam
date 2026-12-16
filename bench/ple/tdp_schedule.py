@@ -2,6 +2,8 @@
 
 Values are unsigned plain decimal strings. No units, prices, or source facts
 are inferred. The co-located ple_tdp executable encodes the calculated rows.
+The source gate supplies selected rate descriptions and source specifications
+in the stacked production integration (PR #38).
 """
 from decimal import Context, Decimal, localcontext
 import json
@@ -27,6 +29,8 @@ _MATERIALS = {
     "aggregate": r"\baggregate\b",
     "asphalt": r"\basphalt\b|\bAC\s+(?:pavement|paving|surface|surfacing|over\s+aggregate)\b",
     "RCP": r"\b(?:RCP|reinforced\s+concrete\s+pipe)\b",
+    "HDPE": r"\b(?:HDPE|high[ -]density\s+polyethylene)\b",
+    "PVC": r"\b(?:PVC|polyvinyl\s+chloride)\b",
 }
 _UNIT_GROUPS = {
     "each": {"ea", "each", "each.", "unit", "units", "count", "no", "no."},
@@ -57,7 +61,7 @@ def _specifications(specs):
         if not isinstance(kind, str) or kind not in _KINDS:
             raise ValueError("invalid specification kind")
         material = spec.get("material", "")
-        if not isinstance(material, str) or material.lower() not in {"", "aggregate", "asphalt", "rcp"}:
+        if not isinstance(material, str) or material.lower() not in {"", "aggregate", "asphalt", "rcp", "hdpe", "pvc"}:
             raise ValueError("invalid specification material")
         diameter = spec.get("diameter_in", "")
         if diameter != "":
@@ -78,23 +82,35 @@ def _compatible_rate(description, unit, specs):
         return
     kind = next(iter(kinds))
     candidates = specs.get(kind, set())
-    if len(candidates) != 1:
+    if not candidates or (kind != "pipe" and len(candidates) != 1):
         return
-    material, diameter, typ = next(iter(candidates))
     rate_materials = {m.lower() for m in _matches(_MATERIALS, description)}
     # A surface over a base describes the surface material for rate selection.
     if re.search(r"\b(?:asphalt|AC)\s+(?:(?:pavement|surface|surfacing)\s+)?over\s+(?:\w+\s+){0,2}aggregate\b", description, re.I):
         rate_materials = {"asphalt"}
-    if material and len(rate_materials) == 1 and material not in rate_materials:
-        raise ValueError("rate material conflicts with source specification")
     diameters = set()
     for match in re.finditer(r'\b(\d+(?:\.\d+)?)\s*(?:[-–]\s*)?(?:inches\b|inch\b|in\b|["″])', description, re.I):
         diameters.add(Decimal(match.group(1)))
-    if diameter is not None and len(diameters) == 1 and diameter not in diameters:
-        raise ValueError("rate diameter conflicts with source specification")
     types = {m.lower() for m in re.findall(r"\btype\s+([A-Za-z0-9]+)\b", description, re.I)}
-    if typ and len(types) == 1 and typ not in types:
-        raise ValueError("rate type conflicts with source specification")
+    # A diameter-only reach adds no material evidence when a more specific
+    # source fact already describes that same diameter.
+    if kind == "pipe":
+        candidates = {c for c in candidates if not any(
+            c != other and all(a is None or a == "" or a == b for a, b in zip(c, other))
+            for other in candidates)}
+
+    def conflicts(candidate):
+        material, diameter, typ = candidate
+        return {field for field, conflict in (
+            ("material", material and len(rate_materials) == 1 and material not in rate_materials),
+            ("diameter", diameter is not None and len(diameters) == 1 and diameter not in diameters),
+            ("type", typ and len(types) == 1 and typ not in types),
+        ) if conflict}
+
+    mismatches = [conflicts(candidate) for candidate in candidates]
+    if all(mismatches):
+        fields = ", ".join(sorted(set().union(*mismatches)))
+        raise ValueError(f"rate {fields} conflicts with source specification")
     normalized = " ".join(unit.lower().split())
     groups = {name for name, units in _UNIT_GROUPS.items() if normalized in units}
     expected = {"manhole": {"each"}, "curb inlet": {"each"},
