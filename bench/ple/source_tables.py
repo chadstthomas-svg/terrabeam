@@ -406,16 +406,28 @@ def plan_checks(plan, rates, references):
         if drop > 0 and pct > 0:
             checks.append(dict(kind='pipe', **span, slope_source=slopes[0]['source'],
                                drop_ft=str(drop), slope_pct=str(pct), length_ft=str(drop*100/pct)))
-    groups = {}
+    groups, seen, invalid, reach_ids = {}, set(), set(), set()
     sheet = None
     for row in references:
         name = row[0].rsplit('!', 1)[0]
         if row[1:6] == ['Reach','From Node','To Node','Length (LF)','Diameter (in)']:
+            if name in seen:
+                invalid.add(name)
+            seen.add(name)
             sheet = name
-        elif name==sheet and len(row)>=6 and all(isinstance(x,(int,float)) and x>0 for x in row[4:6]):
+        elif name == sheet:
+            valid = (len(row) >= 6 and all(isinstance(x, str) and x.strip() for x in row[1:4])
+                     and row[2] != row[3] and all(type(x) in (int, float) and
+                     Decimal(str(x)).is_finite() and x > 0 for x in row[4:6]))
+            if not valid or (sheet, row[1]) in reach_ids:
+                invalid.add(sheet)
+                continue
+            reach_ids.add((sheet, row[1]))
             key = (sheet, row[5])
             groups[key] = groups.get(key, Decimal(0)) + Decimal(str(row[4]))
     for (name, diameter), length in groups.items():
+        if name in invalid:
+            continue
         checks.append(dict(kind='scheduled reaches', source=name, diameter_in=str(diameter),
                            length_ft=str(length)))
     return checks

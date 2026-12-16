@@ -33,3 +33,12 @@ class PlanEvidenceTests(unittest.TestCase):
                       ['B!2','P1','A','D',20,12]]
         result, = plan_checks(plan, [], references)
         self.assertEqual(result['length_ft'],'12.5')
+
+    def test_incomplete_or_duplicate_reaches_are_not_summed(self):
+        header = ['A!1', 'Reach', 'From Node', 'To Node', 'Length (LF)', 'Diameter (in)']
+        first = ['A!2', 'P1', 'A', 'B', 8.2, 12]
+        for second in (['A!3', 'P1', 'B', 'C', 4.3, 12],
+                       ['A!3', 'P2', 'B', 'C', None, 12],
+                       ['A!3', 'P2', 'B', 'B', 4.3, 12],
+                       ['A!3', 'P2', 'B', 'C', float('inf'), 12]):
+            self.assertEqual(plan_checks(plan_evidence([], 'test.pdf'), [], [header, first, second]), [])
