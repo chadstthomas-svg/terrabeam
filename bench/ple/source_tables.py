@@ -46,20 +46,34 @@ def read_source(root, path):
 def schedule_references(text):
     """Extract the jurisdiction and effective date cited by the named estimate."""
     found = set()
-    for match in re.finditer(r"\b([A-Z][a-z]+(?: [A-Z][a-z]+){0,4}) Uniform Unit Cost Schedule\b", text):
+    pattern = r"\b([a-z][a-z'-]*(?:[ \t]+[a-z][a-z'-]*){0,5})[ \t]+Uniform Unit Cost Schedule\b"
+    for match in re.finditer(pattern, text, re.I):
+        words = match[1].casefold().split()
+        markers = {"per", "the", "with", "by", "of", "in", "for"}
+        start = max((i for i, word in enumerate(words) if word in markers), default=-1)
+        words = words[start + 1:]
+        if not words or words[-1] not in {"county", "city", "parish", "state", "district", "municipality"}:
+            continue
         date = re.search(r"\beffective(?:\s+date)?\s*[: ]\s*(\d{2}/\d{2}/\d{4})",
                          text[match.end():match.end() + 160], re.I)
         if date:
-            found.add((match[1].casefold(), date[1]))
+            found.add((" ".join(words), date[1]))
     return found
 
 
 def matches_schedule(text, identity):
-    normalized = re.sub(r"[^a-z0-9]+", " ", text.casefold())
     jurisdiction, date = identity
+    title = re.search(r"(?im)^([^\n]{0,100}?)\buniform\s+unit\s+cost\s+schedule\b", text)
+    if not title:
+        return False
+    prefix = title[1].strip(" \t–—-:,")
+    if not prefix:
+        preceding = text[:title.start()].rstrip().splitlines()
+        prefix = preceding[-1].strip() if preceding else ""
+    prefix = re.sub(r"\s+public\s+works$", "", prefix, flags=re.I)
+    parsed_jurisdiction = " ".join(re.findall(r"[a-z0-9]+", prefix.casefold()))
     effective = re.search(r"\beffective(?:\s+date)?\s*:?\s*(\d{2}/\d{2}/\d{4})", text, re.I)
-    return (jurisdiction in normalized and "uniform unit cost schedule" in normalized
-            and effective is not None and effective[1] == date)
+    return parsed_jurisdiction == jurisdiction and effective is not None and effective[1] == date
 
 
 def number(value):
@@ -134,8 +148,8 @@ def rates(text, section, source):
         yield dict(id=item, description=description, unit=unit, price=price, source=source)
 
 
-def pdf_worker(section, source, identity):
-    """Run the native PDF parser in a process with hard memory and CPU limits."""
+def worker_setup():
+    """Limit native parsers and keep their diagnostics out of the result."""
     import resource
     for kind, limit in ((resource.RLIMIT_AS, 512 * 1024 * 1024),
                         (resource.RLIMIT_CPU, 15), (resource.RLIMIT_FSIZE, 65536),
@@ -144,13 +158,25 @@ def pdf_worker(section, source, identity):
         if hard != resource.RLIM_INFINITY:
             limit = min(limit, hard)
         resource.setrlimit(kind, (limit, limit))
-    # Native parser diagnostics must not contaminate the JSON output.
     output = os.dup(1)
     with open(os.devnull, "wb") as sink:
         os.dup2(sink.fileno(), 1)
     data = sys.stdin.buffer.read(MAX_FILE + 1)
     if len(data) > MAX_FILE:
-        raise ValueError("oversized PDF")
+        raise ValueError("oversized source")
+    return output, data
+
+
+def worker_write(output, value):
+    encoded = json.dumps(value, separators=(",", ":"), default=str).encode()
+    if len(encoded) > MAX_PACKET:
+        raise ValueError("oversized source packet")
+    with os.fdopen(output, "wb") as f:
+        f.write(encoded)
+
+
+def pdf_worker(section, source, identity):
+    output, data = worker_setup()
     import pymupdf
     rows, total_chars = [], 0
     with pymupdf.open(stream=data, filetype="pdf") as doc:
@@ -167,16 +193,60 @@ def pdf_worker(section, source, identity):
                 if len(rows) >= 500:
                     raise ValueError("too many rate rows")
                 rows.append(row)
-    encoded = json.dumps(rows, separators=(",", ":")).encode()
-    if len(encoded) > MAX_PACKET:
-        raise ValueError("oversized PDF rate packet")
-    with os.fdopen(output, "wb") as f:
-        f.write(encoded)
+    worker_write(output, rows)
 
 
-def pdf_rates(data, section, source, identity):
-    # A bounded output file also limits diagnostics from native code. The parent
-    # never parses the PDF and only reads a bounded JSON result.
+def workbook_worker(section, filename):
+    output, data = worker_setup()
+    import openpyxl
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        entries = z.infolist()
+        if len(entries) > 512 or sum(x.file_size for x in entries) > 32000000:
+            raise ValueError("oversized workbook")
+    book = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True, keep_links=False)
+    result = dict(inventory=[], references=[], identities=[])
+    book_refs, cells_seen, reference_bytes = set(), 0, 2
+    try:
+        if len(book.worksheets) > 64:
+            raise ValueError("too many worksheets")
+        for sheet in book:
+            if not sheet.max_row or sheet.max_row > 2000 or not sheet.max_column or sheet.max_column > 80:
+                raise ValueError("unsupported sheet dimensions")
+            cells_seen += sheet.max_row * sheet.max_column
+            if cells_seen > 250000:
+                raise ValueError("too many workbook cells")
+            source = f"{filename}/{sheet.title}"
+            rows = list(sheet.values)
+            for row in rows:
+                for cell in row:
+                    if isinstance(cell, str):
+                        book_refs.update(schedule_references(cell))
+            items = section_rows(rows, section, source)
+            if items:
+                if result["inventory"]:
+                    raise ValueError("multiple source tables")
+                result["inventory"] = items
+            if re.search(r"\b(schedule|summary)\b", sheet.title, re.I):
+                for i, row in enumerate(rows, 1):
+                    if any(isinstance(x, (int, float)) for x in row) or str(row[0]).lower() in ("reach", "item"):
+                        entry = [f"{source}!{i}", *row]
+                        # Shared strings can be repeated in every cell. Bound the
+                        # expanded row before JSON encoding, then count its bytes.
+                        if sum(len(str(x)) for x in entry) + reference_bytes > MAX_PACKET:
+                            raise ValueError("oversized workbook references")
+                        reference_bytes += len(json.dumps(entry, separators=(",", ":"), default=str)) + 1
+                        if reference_bytes > MAX_PACKET:
+                            raise ValueError("oversized workbook references")
+                        result["references"].append(entry)
+    finally:
+        book.close()
+    if result["inventory"]:
+        result["identities"] = sorted(book_refs)
+    worker_write(output, result)
+
+
+def run_worker(mode, args, data):
+    # Only bounded JSON from the limited parser process is read by the parent.
     script = globals().get("__file__")
     if script and not script.startswith("<"):
         command = [sys.executable, "-I", str(Path(script).resolve())]
@@ -190,21 +260,26 @@ def pdf_rates(data, section, source, identity):
     with tempfile.TemporaryFile() as out:
         try:
             proc = subprocess.run(
-                [*command, "--pdf-worker", section, source, json.dumps(identity)], input=data, stdout=out,
-                stderr=subprocess.DEVNULL, timeout=20, check=False)
+                [*command, mode, *args], input=data, stdout=out,
+                stderr=subprocess.DEVNULL, timeout=20, check=False,
+                env={**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1",
+                     "MKL_NUM_THREADS": "1", "NUMEXPR_NUM_THREADS": "1"})
         except subprocess.TimeoutExpired as exc:
-            raise ValueError("price schedule exceeded processing time") from exc
+            raise ValueError("source document exceeded processing time") from exc
         if proc.returncode:
-            raise ValueError("invalid, mismatched, or oversized price schedule")
+            raise ValueError("invalid, mismatched, or oversized source document")
         out.seek(0)
         encoded = out.read(MAX_PACKET + 1)
     if len(encoded) > MAX_PACKET:
-        raise ValueError("oversized PDF rate packet")
+        raise ValueError("oversized source packet")
     return json.loads(encoded)
 
 
+def pdf_rates(data, section, source, identity):
+    return run_worker("--pdf-worker", [section, source, json.dumps(identity)], data)
+
+
 def extract(root, instruction):
-    import openpyxl
     sections = set(re.findall(r"\bsection\s+(\d+)\b(?!\.\d)", instruction, re.I))
     if len(sections) != 1:
         raise ValueError("one numbered section required")
@@ -222,42 +297,21 @@ def extract(root, instruction):
                 pdfs.append(p)
     if not 1 <= len(books) <= 8 or len(pdfs) != 1:
         raise ValueError("ambiguous or missing sources")
-    named_pdfs = {name.casefold() for name in re.findall(r"[\w.-]+\.pdf\b", instruction, re.I)}
-    if named_pdfs and pdfs[0].name.casefold() not in named_pdfs:
+    if re.search(r"\.pdf\b", instruction, re.I) and not re.search(
+            r"(?<![\w.-])" + re.escape(pdfs[0].name) + r"(?![\w.-])", instruction, re.I):
         raise ValueError("PDF does not match the named schedule")
     result = dict(section=section, inventory=[], references=[], rates=[])
     identities = set()
     for p in sorted(books):
-        data = read_source(root, p)
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            if sum(x.file_size for x in z.infolist()) > 32000000:
-                raise ValueError("oversized workbook")
-        book = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True, keep_links=False)
-        book_refs, book_inventory = set(), False
-        try:
-            for sheet in book:
-                if not sheet.max_row or sheet.max_row > 2000 or not sheet.max_column or sheet.max_column > 80:
-                    raise ValueError("unsupported sheet dimensions")
-                source = f"{p.name}/{sheet.title}"
-                rows = list(sheet.values)
-                for row in rows:
-                    for cell in row:
-                        if isinstance(cell, str):
-                            book_refs.update(schedule_references(cell))
-                items = section_rows(rows, section, source)
-                if items:
-                    if result["inventory"]:
-                        raise ValueError("multiple source tables")
-                    result["inventory"] = items
-                    book_inventory = True
-                if re.search(r"\b(schedule|summary)\b", sheet.title, re.I):
-                    for i,row in enumerate(rows,1):
-                        if any(isinstance(x,(int,float)) for x in row) or str(row[0]).lower() in ("reach","item"):
-                            result["references"].append([f"{source}!{i}", *row])
-        finally:
-            book.close()
-        if book_inventory:
-            identities.update(book_refs)
+        packet = run_worker("--workbook-worker", [section, p.name], read_source(root, p))
+        if packet["inventory"]:
+            if result["inventory"]:
+                raise ValueError("multiple source tables")
+            result["inventory"] = packet["inventory"]
+            identities.update(tuple(identity) for identity in packet["identities"])
+        result["references"].extend(packet["references"])
+        if len(json.dumps(result["references"], separators=(",", ":"))) > MAX_PACKET:
+            raise ValueError("oversized workbook references")
     if not result["inventory"]:
         raise ValueError("no complete source table")
     if len(identities) != 1:
@@ -273,6 +327,8 @@ def extract(root, instruction):
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--pdf-worker":
         pdf_worker(sys.argv[2], sys.argv[3], json.loads(sys.argv[4]))
+    elif len(sys.argv) > 1 and sys.argv[1] == "--workbook-worker":
+        workbook_worker(sys.argv[2], sys.argv[3])
     else:
         data = extract(Path.cwd(), json.loads(sys.stdin.read()))
         output = json.dumps(data, separators=(",", ":"), default=str)

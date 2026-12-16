@@ -1,7 +1,10 @@
+import importlib.util
+import io
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from source_tables import matches_schedule, pdf_rates, rates, read_source, schedule_references, section_rows
+from unittest.mock import patch
+from source_tables import extract, matches_schedule, pdf_rates, rates, read_source, run_worker, schedule_references, section_rows
 
 
 class SourceTests(unittest.TestCase):
@@ -67,6 +70,45 @@ class SourceTests(unittest.TestCase):
         self.assertFalse(matches_schedule("Clark County Uniform Unit Cost Schedule Effective 01/01/2025", identity))
         self.assertFalse(matches_schedule("Clark County Uniform Unit Cost Schedule Effective 01/01/2027 "
                                           "Supersedes 01/01/2026", identity))
+        self.assertFalse(matches_schedule("NORTH CLARK COUNTY UNIFORM UNIT COST SCHEDULE "
+                                          "Effective 01/01/2026", identity))
+        self.assertEqual(schedule_references("CLARK COUNTY UNIFORM UNIT COST SCHEDULE, EFFECTIVE 01/01/2026"), refs)
+
+    def test_named_schedule_with_spaces(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Estimate.xlsx").write_bytes(b"workbook")
+            (root / "Clark County Price Schedule.pdf").write_bytes(b"pdf")
+            packet = {"inventory": [{"id": "4.10"}], "references": [],
+                      "identities": [["clark county", "01/01/2026"]]}
+            with patch("source_tables.run_worker", return_value=packet), patch(
+                    "source_tables.pdf_rates", return_value=[{"id": "4.10"}]):
+                result = extract(root, "Section 4 Estimate: use Clark County Price Schedule.pdf")
+            self.assertEqual(result["rates"][0]["id"], "4.10")
+
+    @unittest.skipUnless(importlib.util.find_spec("pymupdf"), "PyMuPDF not installed")
+    def test_valid_pdf_worker(self):
+        import pymupdf
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            page.insert_text((72, 72), "Clark County Public Works - Uniform Unit Cost Schedule\n"
+                             "Effective 01/01/2026\n4.10\nTrench\nLF\n$1.00")
+            data = doc.tobytes()
+        result = pdf_rates(data, "4", "schedule.pdf", ("clark county", "01/01/2026"))
+        self.assertEqual([(r["id"], r["price"]) for r in result], [("4.10", "1.00")])
+
+    @unittest.skipUnless(importlib.util.find_spec("openpyxl"), "openpyxl not installed")
+    def test_workbook_worker_bounds_expanded_references(self):
+        import openpyxl
+        book = openpyxl.Workbook()
+        sheet = book.active
+        sheet.title = "Summary"
+        for _ in range(100):
+            sheet.append([1, "x" * 1000])
+        data = io.BytesIO()
+        book.save(data)
+        with self.assertRaisesRegex(ValueError, "invalid, mismatched, or oversized"):
+            run_worker("--workbook-worker", ["4", "Estimate.xlsx"], data.getvalue())
 
     def test_invalid_pdf_worker_fails_closed(self):
         with self.assertRaisesRegex(ValueError, "invalid, mismatched, or oversized"):
