@@ -166,6 +166,26 @@ class OutputPathTests(unittest.TestCase):
 
 
 class TestCoverage(unittest.TestCase):
+    def test_scheduled_reaches_and_uncandidated_manholes(self):
+        from source_gate import review_candidates, plan_specifications
+        inventory = [dict(id="a", description="18-inch PVC pipe", unit="LF", quantity="40.5"),
+                     dict(id="b", description="18-inch PVC pipe", unit="LF", quantity="9.5"),
+                     dict(id="c", description="118-inch PVC pipe", unit="LF", quantity="100")]
+        rates = [dict(id="r", description="18-inch PVC pipe", unit="LF"),
+                 dict(id="m", description="Manhole, 48-inch", unit="EA")]
+        plan = dict(specs=[dict(kind="manhole", diameter_in="48", source="plan")],
+                    candidates=[dict(kind="scheduled reaches", source="sheet", diameter_in="18", length_ft="55"),
+                                dict(kind="pipe", source="plan", diameter_in="18", material="PVC")])
+        checks = review_candidates(dict(plan=plan, inventory=inventory, rates=rates))
+        reaches = next(c for c in checks if c["kind"] == "scheduled reaches")
+        self.assertEqual(reaches["booked_ids"], ["a", "b"])
+        self.assertEqual(reaches["booked_length_ft"], "50.0")
+        self.assertEqual(reaches["rate_candidates"], ["r"])
+        self.assertEqual(checks[-1]["related_rates"], ["m"])
+        specs = plan_specifications(plan)
+        self.assertEqual(specs[1], dict(kind="pipe", source="sheet", diameter_in="18"))
+        self.assertEqual(specs[2], dict(kind="pipe", source="plan", diameter_in="18", material="PVC"))
+
     def test_unbooked_and_related(self):
         from source_gate import review_candidates
         rates = [dict(id="a", description="18-inch PVC", unit="LF"),

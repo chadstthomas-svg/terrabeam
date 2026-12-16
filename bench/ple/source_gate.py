@@ -63,8 +63,10 @@ def review_candidates(packet):
     checks = []
     inventory = packet["inventory"]
     rates = packet["rates"]
+    handled_manhole = False
     for item in plan.get("candidates", []):
         if item["kind"] == "manhole":
+            handled_manhole = True
             base = [r["id"] for r in inventory if re.search(r"\bmanhole\b", r["description"], re.I)]
             extras = [r["id"] for r in rates if r["unit"] == "VF" and
                       re.search(r"manhole.*(?:additional|excess|beyond).*depth", r["description"], re.I)]
@@ -78,10 +80,25 @@ def review_candidates(packet):
                         and re.search(pattern, r["description"], re.I)]
             checks.append(dict(kind="pipe", source=item["source"], booked_ids=matching(inventory),
                                rate_candidates=matching(rates), verify="separate reach or already included"))
+        if item["kind"] == "scheduled reaches":
+            diameter_text = format(Decimal(item["diameter_in"]).normalize(), "f")
+            diameter = re.compile(r'(?<![\d.])' + re.escape(diameter_text) +
+                                  r'(?:\s*[-–]\s*|\s*)(?:inches\b|inch\b|in\b\.?|["″])', re.I)
+            pipe = re.compile(r"\b(?:pipes?|RCP|HDPE|PVC)\b", re.I)
+            def matching(rows):
+                return [r for r in rows if r["unit"].upper() == "LF" and
+                        diameter.search(r["description"]) and pipe.search(r["description"])]
+            booked = matching(inventory)
+            length = sum((Decimal(r["quantity"]) for r in booked), Decimal(0))
+            checks.append(dict(kind="scheduled reaches", source=item["source"],
+                               diameter_in=item["diameter_in"], length_ft=item["length_ft"],
+                               booked_ids=[r["id"] for r in booked], booked_length_ft=str(length),
+                               rate_candidates=[r["id"] for r in matching(rates)],
+                               verify="compare total length, material and reach scope"))
     seen = set()
     for spec in plan.get("specs", []):
         kind = spec["kind"]
-        if kind in seen or kind == "manhole":
+        if kind in seen or (kind == "manhole" and handled_manhole):
             continue
         seen.add(kind)
         def related(rows):
@@ -89,6 +106,18 @@ def review_candidates(packet):
         checks.append(dict(kind=kind, booked_ids=related(inventory), related_rates=related(rates),
                            verify="check material, layers and type before pricing or reporting no match"))
     return checks
+
+
+def plan_specifications(plan):
+    """Include pipe facts from both plan notes and the reach schedule."""
+    specs = list(plan.get("specs", []))
+    for candidate in plan.get("candidates", []):
+        if candidate["kind"] in ("pipe", "scheduled reaches"):
+            spec = dict(kind="pipe", source=candidate["source"], diameter_in=candidate["diameter_in"])
+            if candidate.get("material"):
+                spec["material"] = candidate["material"]
+            specs.append(spec)
+    return specs
 
 
 def document_amounts(data):
@@ -282,7 +311,7 @@ class Gate:
                 raise ValueError("too many rows")
             rows = [self.price(r) for r in payload["rows"]]
             result = calculate(self.packet["inventory"], dict(payload,rows=rows),
-                               specs=self.packet.get("plan", {}).get("specs"))
+                               specs=plan_specifications(self.packet.get("plan", {})))
             if self.bond and not result.get("bond"):
                 result["errors"].append("Provide bond_base, bond_factor, bond_increment and bond.")
                 result["ok"] = False
