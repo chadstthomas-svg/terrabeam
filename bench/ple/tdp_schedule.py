@@ -25,12 +25,12 @@ _KINDS = {
 }
 _MATERIALS = {
     "aggregate": r"\baggregate\b",
-    "asphalt": r"\basphalt\b",
+    "asphalt": r"\basphalt\b|\bAC\s+(?:pavement|paving|surface|surfacing|over\s+aggregate)\b",
     "RCP": r"\b(?:RCP|reinforced\s+concrete\s+pipe)\b",
 }
 _UNIT_GROUPS = {
     "each": {"ea", "each", "each.", "unit", "units", "count", "no", "no."},
-    "length": {"ft", "lf", "lin ft", "linear ft", "m", "lm", "linear m", "lin m"},
+    "length": {"ft", "lf", "vf", "vertical ft", "vertical foot", "vertical feet", "lin ft", "linear ft", "m", "lm", "linear m", "lin m"},
     "area": {"sf", "sq ft", "ft2", "ft²", "sy", "sq yd", "yd2", "yd²", "m2", "m²", "sq m"},
     "volume": {"cy", "cu yd", "yd3", "yd³", "m3", "m³", "cu m", "cf", "cu ft"},
     "weight": {"ton", "tons", "tonne", "tonnes", "lb", "lbs", "kg", "t"},
@@ -82,6 +82,9 @@ def _compatible_rate(description, unit, specs):
         return
     material, diameter, typ = next(iter(candidates))
     rate_materials = {m.lower() for m in _matches(_MATERIALS, description)}
+    # A surface over a base describes the surface material for rate selection.
+    if re.search(r"\b(?:asphalt|AC)\s+(?:(?:pavement|surface|surfacing)\s+)?over\s+(?:\w+\s+){0,2}aggregate\b", description, re.I):
+        rate_materials = {"asphalt"}
     if material and len(rate_materials) == 1 and material not in rate_materials:
         raise ValueError("rate material conflicts with source specification")
     diameters = set()
@@ -96,6 +99,9 @@ def _compatible_rate(description, unit, specs):
     groups = {name for name, units in _UNIT_GROUPS.items() if normalized in units}
     expected = {"manhole": {"each"}, "curb inlet": {"each"},
                 "pipe": {"length"}, "access ramp": {"each", "area"}}[kind]
+    if kind == "manhole" and re.search(r"\bdepth\b", description, re.I) and re.search(
+            r"\b(?:additional|excess|beyond|extra)\b", description, re.I):
+        expected = {"length"}
     if groups and not groups & expected:
         raise ValueError("rate unit conflicts with source specification")
 
