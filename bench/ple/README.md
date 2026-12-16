@@ -100,7 +100,10 @@ The harness reads before drafting and retains the original inventory in the
 session and system context. The schedule_reconcile tool resolves numeric unit
 prices from the published rate ID, checks coverage and submitted claims, and
 returns a TDP breakdown. A requested DOCX must contain the resulting amounts.
-This checks numeric presence, not semantic placement. Reasons, citations,
+For DOCX tables, put each final label and its amount in the same row, such as
+“Reconciled bond” in the first cell and “$2,000” in the next cell. Separate
+label and amount rows are unsupported because their association is ambiguous.
+This checks labeled numeric presence, not semantic placement. Reasons, citations,
 measurements, applicability of rates, omissions from the plans and bond inputs
 remain model decisions. After three reminders or at the deadline the harness
 reports an incomplete run if reconciliation has not passed. PLE may still

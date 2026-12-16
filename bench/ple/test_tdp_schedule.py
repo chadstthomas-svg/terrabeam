@@ -211,6 +211,22 @@ class ScheduleTests(unittest.TestCase):
         self.assertFalse(check("18-inch HDPE pipe")["ok"])
         self.assertFalse(check("24-inch PVC pipe")["ok"])
 
+    def test_pipe_material_evidence_and_dominance(self):
+        specific = dict(kind="pipe", material="PVC", diameter_in="18", source="profile")
+        generic = dict(kind="pipe", diameter_in="18", source="reach")
+        other = dict(kind="pipe", material="HDPE", diameter_in="18", source="other")
+        for facts in ([specific, generic], [generic, specific], [specific]):
+            specs = schedule._specifications(facts)
+            with self.assertRaisesRegex(ValueError, "lacks required material"):
+                schedule._compatible_rate("18-inch pipe", "LF", specs)
+            schedule._compatible_rate("18-inch PVC pipe", "LF", specs)
+            with self.assertRaisesRegex(ValueError, "material conflicts"):
+                schedule._compatible_rate("18-inch HDPE pipe", "LF", specs)
+        # A genuinely ambiguous material or a diameter-only source cannot
+        # establish a single required material.
+        for facts in ([specific, other, generic], [generic]):
+            schedule._compatible_rate("18-inch pipe", "LF", schedule._specifications(facts))
+
     def test_layer_thickness_and_pipe_shorthand(self):
         def check(description, unit, spec):
             rows = [row("a", "keep"), row("b", "keep"),

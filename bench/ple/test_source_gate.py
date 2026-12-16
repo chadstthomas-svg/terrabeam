@@ -107,6 +107,17 @@ class TestGate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(document_amounts(data.getvalue()),
                          {"subtotal": {Decimal("12.50")}, "bond": {Decimal("2000")}})
 
+    def test_separate_table_rows_do_not_associate_labels_with_amounts(self):
+        data = io.BytesIO()
+        ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        xml = (f'<w:document xmlns:w="{ns}"><w:body><w:tbl>'
+               '<w:tr><w:tc><w:p><w:r><w:t>Reconciled bond</w:t></w:r></w:p></w:tc></w:tr>'
+               '<w:tr><w:tc><w:p><w:r><w:t>$2,000</w:t></w:r></w:p></w:tc></w:tr>'
+               '</w:tbl></w:body></w:document>')
+        with zipfile.ZipFile(data, "w") as doc:
+            doc.writestr("word/document.xml", xml)
+        self.assertEqual(document_amounts(data.getvalue()), {"subtotal": set(), "bond": set()})
+
     async def test_unnamed_word_output_requires_a_changed_document(self):
         self.session.instruction="Prepare a Word memo with the section subtotal."
         gate=Gate(self.session)

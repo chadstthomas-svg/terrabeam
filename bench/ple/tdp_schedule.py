@@ -102,6 +102,14 @@ def _compatible_rate(description, unit, specs):
         candidates = {c for c in candidates if not any(
             c != other and all(a is None or a == "" or a == b for a, b in zip(c, other))
             for other in candidates)}
+        # A generic diameter-only reach must not erase a material specified
+        # for that diameter. Require material evidence only when it is unique.
+        if len(diameters) == 1 and not rate_materials:
+            diameter = next(iter(diameters))
+            materials = {material for material, size, _ in candidates
+                         if size == diameter and material}
+            if len(materials) == 1:
+                raise ValueError("pipe rate lacks required material specification")
 
     def conflicts(candidate):
         material, diameter, typ = candidate
