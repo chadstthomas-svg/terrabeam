@@ -173,6 +173,26 @@ class ScheduleTests(unittest.TestCase):
             self.assertFalse(result["ok"])
             self.assertIsNone(result["subtotal"])
 
+    def test_surface_layers_depth_units_and_case(self):
+        def check(description, unit, spec):
+            rows = [row("a", "keep"), row("b", "keep"),
+                    row("c", "add", quantity="1", unit=unit, price="5",
+                        rate_description=description)]
+            with patch.object(schedule, "_encode_frames", return_value=[]):
+                return schedule.calculate(inventory(), {"rows": rows, "subtotal": "27"},
+                                          specs=[dict(source="plan", **spec)])
+        ramp = dict(kind="access ramp", material="asphalt")
+        self.assertFalse(check("Aggregate access ramp", "EA", ramp)["ok"])
+        self.assertTrue(check("AC over aggregate access ramp", "EA", ramp)["ok"])
+        self.assertFalse(check("AC over aggregate access ramp", "EA",
+                               dict(kind="access ramp", material="aggregate"))["ok"])
+        self.assertTrue(check("Manhole additional depth", "VF", dict(kind="manhole"))["ok"])
+        self.assertFalse(check("Manhole additional depth", "EA", dict(kind="manhole"))["ok"])
+        self.assertTrue(check('60-inch rcp pipe', "LF",
+                              dict(kind="pipe", material="RCP", diameter_in="60"))["ok"])
+        self.assertFalse(check('48-inch rcp pipe', "LF",
+                               dict(kind="pipe", material="RCP", diameter_in="60"))["ok"])
+
     def test_encoder_splits_large_frames_and_checks_returned_rows(self):
         rows = [{"row_id": str(i), "status": "keep", "amount": "1", "unit": "USD"}
                 for i in range(5)]
