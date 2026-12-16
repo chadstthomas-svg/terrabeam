@@ -371,8 +371,12 @@ class Gate:
             if errors:
                 result = dict(ok=False, errors=errors, subtotal=None, tdp=[])
             else:
-                evidence = ({"quantity_bases": self.packet["quantity_bases"]}
-                            if "quantity_bases" in self.packet else {})
+                evidence = {}
+                if self.packet.get("quantity_bases"):
+                    evidence = dict(quantity_bases=self.packet.get("quantity_bases") or None,
+                                    allow_round_up=bool(re.search(
+                                        r"\b(?:round(?:ed|ing)?\s+up|ceiling)\b",
+                                        self.session.instruction, re.I)))
                 result = calculate(self.packet["inventory"], dict(payload, rows=rows),
                                    specs=plan_specifications(self.packet.get("plan", {})), **evidence)
                 # Calculator errors identify indexes; attach source row IDs for direct repair.
