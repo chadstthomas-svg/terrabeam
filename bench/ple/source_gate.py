@@ -22,14 +22,14 @@ def schema():
                          "measurements":{"type":"array","items":text}}}
     return {"type":"function","function":{
         "name":"schedule_reconcile",
-        "description":("Required before submission. Send every inventory id once with source and reason. "
+        "description":("Required before submission. To revalidate the last valid proposal, send restore_last_valid=true alone. Send every inventory id once with source and reason. "
                        "keep/flag carry booked amount, exclude removes it. For replace/add give published "
                        "rate_id and quantity OR measurements and allowance for excess per component. Use quantity_basis to reference independently extracted quantity evidence when changing quantities or adding work. "
                        "Plain decimal strings. Omit subtotal to preview. Confirm by resending full rows "
                        "with computed subtotal and any required bond fields. Bond = (other costs "
                        "bond_base + subtotal) * bond_factor rounded up to bond_increment."),
-        "parameters":{"type":"object","additionalProperties":False,"required":["rows"],
-                      "properties":{"rows":{"type":"array","items":row},
+        "parameters":{"type":"object","additionalProperties":False,"required":[],
+                      "properties":{"restore_last_valid":{"type":"boolean"},"rows":{"type":"array","items":row},
                                     **{k:text for k in ("subtotal","bond","bond_base","bond_increment","bond_factor")}}}}}
 
 
@@ -124,12 +124,24 @@ def plan_specifications(plan):
 
 
 def quantity_round_up_requested(instruction):
-    """Require rounding language tied to quantities, independently of bond rounding."""
-    rounding = r"(?:round(?:ed|ing)?\s+up|ceiling)"
-    quantity = r"(?:quantit(?:y|ies)|measured\s+lengths?|lengths?|volumes?|counts?)"
-    return bool(re.search(rf"\b{rounding}\b[^.;\n]{{0,35}}\b{quantity}\b|"
-                          rf"\b{quantity}\b[^.;\n]{{0,35}}\b{rounding}\b",
-                          instruction, re.I))
+    """Recognize explicit quantity rounding independently of bond rounding."""
+    subject = r"(?:(?:pipe|measured|scheduled)\s+)?(?:quantit(?:y|ies)|lengths?|volumes?|counts?)"
+    rounding = r"round(?:ed|ing)?"
+    patterns = (
+        rf"\b{rounding}\s+(?:the\s+|each\s+|all\s+)?{subject}\b[^.;\n]{{0,35}}",
+        rf"\b{rounding}\s+up\s+(?:the\s+|each\s+|all\s+)?{subject}\b",
+        rf"\b(?:ceiling\s+of\s+(?:the\s+|each\s+)?{subject}|{subject}\s+(?:rounded?\s+up|ceiling))\b",
+    )
+    for pattern in patterns:
+        for match in re.finditer(pattern, instruction, re.I):
+            text = match.group()
+            if re.search(r"\b(?:up|ceiling|next\s+whole|next\s+increment)\b", text, re.I):
+                return True
+    return False
+
+
+class ReconciliationStopped(BaseException):
+    """Stop the agent loop after sustained identical failed tool calls."""
 
 
 def document_amounts(data):
@@ -232,6 +244,8 @@ class Gate:
         self.accepted = None
         self.last_valid = None
         self.last_rows = None
+        self.last_payload = None
+        self.identical_failures = 0
         self.failure_signature = None
         self.failure_count = 0
         self.failed_proposal = None
@@ -351,7 +365,8 @@ class Gate:
             # Keep the error details available, but do not repeatedly return large frames.
             result["tdp"] = []
             result["retry_limit"] = ("Repeated failure circuit open. Change the proposal to resolve "
-                                     "the listed errors. A valid proposal will close the circuit.")
+                                     "the listed errors. A valid proposal will close the circuit. "
+                                     "Eight identical failed attempts stop the run.")
         return result
 
     async def submit(self, payload):
@@ -360,9 +375,17 @@ class Gate:
         self.accepted = None
         self.checked = False
         self.reason = "Correct the last schedule_reconcile errors and resubmit all rows."
+        if isinstance(payload, dict) and payload.get("restore_last_valid") is True:
+            if set(payload) != {"restore_last_valid"} or self.last_payload is None:
+                return json.dumps(dict(ok=False, errors=["No restorable proposal, or extra restore fields."], tdp=[]))
+            payload = deepcopy(self.last_payload)
         raw_rows = payload.get("rows") if isinstance(payload, dict) else None
         try:
             proposal = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+            self.identical_failures = self.identical_failures + 1 if proposal == self.failed_proposal else 0
+            if self.identical_failures >= 7:
+                await self.session.log("schedule stopped after eight identical failed proposals")
+                raise ReconciliationStopped("Repeated identical failed reconciliation. Correct the source proposal and rerun.")
             if self.failure_count >= 4 and proposal == self.failed_proposal and self.circuit_response:
                 await self.session.log("schedule repeated proposal circuit open")
                 return json.dumps(self.circuit_response, separators=(",", ":"))
@@ -381,8 +404,8 @@ class Gate:
                 result = dict(ok=False, errors=errors, subtotal=None, tdp=[])
             else:
                 evidence = {}
-                if self.packet.get("quantity_bases"):
-                    evidence = dict(quantity_bases=self.packet.get("quantity_bases") or None,
+                if "quantity_bases" in self.packet:
+                    evidence = dict(quantity_bases=self.packet["quantity_bases"],
                                     allow_round_up=quantity_round_up_requested(self.session.instruction))
                 result = calculate(self.packet["inventory"], dict(payload, rows=rows),
                                    specs=plan_specifications(self.packet.get("plan", {})), **evidence)
@@ -409,6 +432,8 @@ class Gate:
                 self.accepted = deepcopy(result)
                 self.last_valid = deepcopy(result)
                 self.last_rows = deepcopy(raw_rows)
+                self.last_payload = deepcopy(payload)
+                self.identical_failures = 0
                 self.failure_signature = None
                 self.failure_count = 0
                 self.failed_proposal = None

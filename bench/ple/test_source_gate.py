@@ -233,12 +233,15 @@ class TestReconciliationRetries(unittest.IsolatedAsyncioTestCase):
         from source_gate import calculate
         bad = dict(rows=[dict(id="A", action="keep", reason="unchanged", source="ledger")], subtotal="9")
         with patch("source_gate.calculate", wraps=calculate) as calc:
-            for _ in range(5):
+            for _ in range(7):
                 result = json.loads(await self.gate.submit(bad))
             self.assertEqual(calc.call_count, 4)
             self.assertIn("retry_limit", result)
             self.assertEqual(result["tdp"], [])
             self.assertIn("subtotal", result["retry_guidance"])
+            from source_gate import ReconciliationStopped
+            with self.assertRaises(ReconciliationStopped):
+                await self.gate.submit(bad)
             good = json.loads(await self.gate.submit(dict(bad, subtotal="10")))
             self.assertTrue(good["ok"])
             self.assertIsNotNone(self.gate.accepted)
@@ -254,7 +257,8 @@ class TestReconciliationRetries(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.gate.accepted)
         self.assertIsNotNone(self.gate.last_valid)
         self.assertIn("INCOMPLETE", await self.gate.finish("stale"))
-        self.assertTrue(json.loads(await self.gate.submit(good))["ok"])
+        self.assertTrue(json.loads(await self.gate.submit({"restore_last_valid": True}))["ok"])
+        self.assertIsNotNone(self.gate.accepted)
 
     async def test_calculator_error_names_row(self):
         bad = dict(rows=[dict(id="wrong", action="keep", reason="x", source="s")])
@@ -282,5 +286,6 @@ class TestQuantityRoundingPermission(unittest.TestCase):
         from source_gate import quantity_round_up_requested
         self.assertFalse(quantity_round_up_requested("Round up the bond to the next increment."))
         self.assertTrue(quantity_round_up_requested("Round quantities up to whole units."))
+        self.assertTrue(quantity_round_up_requested("Round pipe lengths to the next whole foot."))
         self.assertTrue(quantity_round_up_requested("Use the ceiling of each measured length."))
         self.assertFalse(quantity_round_up_requested("Round the bond up. Check quantities."))
