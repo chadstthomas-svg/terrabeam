@@ -4,7 +4,8 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
-from source_tables import extract, matches_schedule, pdf_rates, rates, read_source, run_worker, schedule_references, section_rows
+from source_tables import (extract, matches_schedule, pdf_rates, rates, read_source, run_worker,
+                           schedule_references, section_rows, sheet_schedule_references)
 
 
 class SourceTests(unittest.TestCase):
@@ -37,6 +38,18 @@ class SourceTests(unittest.TestCase):
             section_rows(wrong_footer, "4", "x")
         with self.assertRaisesRegex(ValueError, "multiple section tables"):
             section_rows(self.rows + self.rows, "4", "x")
+
+    def test_line_extensions_are_checked(self):
+        self.rows[2][2] = 9
+        with self.assertRaisesRegex(ValueError, "extension mismatch"):
+            section_rows(self.rows, "4", "x")
+
+    def test_adjacent_schedule_dates_and_named_places(self):
+        for place in ("State of California", "City of Austin", "District of Columbia"):
+            title = f"{place.upper()} UNIFORM UNIT COST SCHEDULE"
+            expected = {(place.casefold(), "01/01/2026")}
+            self.assertEqual(sheet_schedule_references([[title], ["Effective 01/01/2026"]]), expected)
+            self.assertEqual(sheet_schedule_references([[title, "Effective 01/01/2026"]]), expected)
 
     def test_published_rates(self):
         text="4.10\nTrench\nLF\n$1,220.00\n4.20\nValve\nEA\nActual, ≥ $100\n5.01\nOther\nEA\n$5.00"
@@ -85,17 +98,20 @@ class SourceTests(unittest.TestCase):
             root = Path(tmp)
             (root / "Estimate.xlsx").write_bytes(b"workbook")
             (root / "Clark County Price Schedule.pdf").write_bytes(b"pdf")
-            packet = {"inventory": [{"id": "4.10"}], "references": [],
+            packet = {"inventory": [{"id": "4.10"}, {"id": "4.20"}], "references": [],
                       "identities": [["clark county", "01/01/2026"]]}
             with patch("source_tables.run_worker", return_value=packet), patch(
                     "source_tables.pdf_rates", return_value=[{"id": "4.10"}]):
                 result = extract(root, "Section 4 Estimate: use Clark County Price Schedule.pdf")
             self.assertEqual(result["rates"][0]["id"], "4.10")
+            self.assertEqual([r["id"] for r in result["inventory"]], ["4.10", "4.20"])
 
     @unittest.skipUnless(importlib.util.find_spec("pymupdf"), "PyMuPDF not installed")
     def test_valid_pdf_worker(self):
         import pymupdf
         with pymupdf.open() as doc:
+            cover = doc.new_page()
+            cover.insert_text((72, 72), "Cover page")
             page = doc.new_page()
             page.insert_text((72, 72), "Clark County Public Works - Uniform Unit Cost Schedule\n"
                              "Effective 01/01/2026\n4.10\nTrench\nLF\n$1.00")
