@@ -1,6 +1,8 @@
 """Session-scoped source inventory and submission check for the opt-in PLE harness."""
 from pathlib import Path
 import json
+import hashlib
+from copy import deepcopy
 import re
 import shlex
 import io
@@ -15,19 +17,19 @@ def schema():
     text = {"type": "string"}
     row = {"type":"object", "additionalProperties":False,
            "required":["id","action","reason","source"],
-           "properties":{**{k:text for k in ("id","reason","source","rate_id","quantity","allowance")},
+           "properties":{**{k:text for k in ("id","reason","source","rate_id","quantity","quantity_basis","allowance")},
                          "action":{"type":"string","enum":["keep","flag","replace","add","exclude"]},
                          "measurements":{"type":"array","items":text}}}
     return {"type":"function","function":{
         "name":"schedule_reconcile",
-        "description":("Required before submission. Send every inventory id once with source and reason. "
+        "description":("Required before submission. To revalidate the last valid proposal, send restore_last_valid=true alone. Send every inventory id once with source and reason. "
                        "keep/flag carry booked amount, exclude removes it. For replace/add give published "
-                       "rate_id and quantity OR measurements and allowance for excess per component. "
+                       "rate_id and quantity OR measurements and allowance for excess per component. Use quantity_basis to reference independently extracted quantity evidence when changing quantities or adding work. "
                        "Plain decimal strings. Omit subtotal to preview. Confirm by resending full rows "
                        "with computed subtotal and any required bond fields. Bond = (other costs "
                        "bond_base + subtotal) * bond_factor rounded up to bond_increment."),
-        "parameters":{"type":"object","additionalProperties":False,"required":["rows"],
-                      "properties":{"rows":{"type":"array","items":row},
+        "parameters":{"type":"object","additionalProperties":False,"required":[],
+                      "properties":{"restore_last_valid":{"type":"boolean"},"rows":{"type":"array","items":row},
                                     **{k:text for k in ("subtotal","bond","bond_base","bond_increment","bond_factor")}}}}}
 
 
@@ -50,7 +52,8 @@ These are partial automated matches. Validate page citations, exceptions and
 scope against the original documents. Check for missing work even when no
 booked id exists. Compare exact specifications, including surface vs base
 layers. Report unmatched work explicitly in the memo where requested.
-For an excess charge use the full individual depths and allowance. Avoid
+Use quantity_basis from the supplied quantity_bases for changed quantities and new additions.
+Use the original quantity and unit when unchanged. For an excess charge use the full individual depths and allowance. Avoid
 counting a replacement as an addition or counting an existing reach twice.
 In a requested Word memo, write separate paragraphs labelled Reconciled subtotal:
 $<amount> and, when required, Reconciled bond: $<amount> for the final claims.
@@ -118,6 +121,27 @@ def plan_specifications(plan):
                 spec["material"] = candidate["material"]
             specs.append(spec)
     return specs
+
+
+def quantity_round_up_requested(instruction):
+    """Recognize explicit quantity rounding independently of bond rounding."""
+    subject = r"(?:(?:pipe|measured|scheduled)\s+)?(?:quantit(?:y|ies)|lengths?|volumes?|counts?)"
+    rounding = r"round(?:ed|ing)?"
+    patterns = (
+        rf"\b{rounding}\s+(?:the\s+|each\s+|all\s+)?{subject}\b[^.;\n]{{0,35}}",
+        rf"\b{rounding}\s+up\s+(?:the\s+|each\s+|all\s+)?{subject}\b",
+        rf"\b(?:ceiling\s+of\s+(?:the\s+|each\s+)?{subject}|{subject}\s+(?:rounded?\s+up|ceiling))\b",
+    )
+    for pattern in patterns:
+        for match in re.finditer(pattern, instruction, re.I):
+            text = match.group()
+            if re.search(r"\b(?:up|ceiling|next\s+whole|next\s+increment)\b", text, re.I):
+                return True
+    return False
+
+
+class ReconciliationStopped(BaseException):
+    """Stop the agent loop after sustained identical failed tool calls."""
 
 
 def document_amounts(data):
@@ -218,6 +242,15 @@ class Gate:
             session.instruction, re.I)]
         self.initial_docs = None
         self.accepted = None
+        self.last_valid = None
+        self.last_rows = None
+        self.last_payload = None
+        self.identical_failures = 0
+        self.failure_signature = None
+        self.failure_count = 0
+        self.failed_proposal = None
+        self.circuit_response = None
+        self.memo_diagnostic = ""
         self.reminders = 0
         self.reason = "A complete schedule_reconcile call is required."
         self.bond = bool(re.search(r"\bbond\b", session.instruction, re.I))
@@ -296,41 +329,140 @@ class Gate:
                 if not row.get("measurements") or not row.get("allowance"):
                     raise ValueError("conditional rates require measurements and allowance")
             row.update(price=rate["price"],unit=rate["unit"],rate_description=rate["description"])
-        elif rate_id or any(row.get(k) for k in ("quantity","allowance","measurements")):
+        elif rate_id or any(row.get(k) for k in ("quantity","quantity_basis","allowance","measurements")):
             raise ValueError("keep, flag and exclude take no price or quantity changes")
         return row
 
+    def record_failure(self, result, rows):
+        """Bound repeated feedback while still evaluating changed proposals."""
+        errors = result.get("errors", [])
+        signature = hashlib.sha256(json.dumps(errors, sort_keys=True, default=str).encode()).hexdigest()
+        self.failure_count = self.failure_count + 1 if signature == self.failure_signature else 1
+        self.failure_signature = signature
+        if self.last_valid is not None:
+            result["previous_valid"] = {"subtotal": self.last_valid["subtotal"],
+                                        "bond": self.last_valid.get("bond")}
+            result["regression"] = ("The latest proposal failed validation. The previous valid "
+                                    "proposal is retained for comparison only. Resubmit a complete "
+                                    "valid proposal to authorize submission.")
+        if self.failure_count >= 2:
+            joined = " ".join(errors).lower()
+            repairs = []
+            if "missing inventory id" in joined:
+                repairs.append("Include each missing inventory ID exactly once.")
+            if "rate" in joined:
+                repairs.append("Check each named row's published rate_id and source specification.")
+            if "quantity" in joined or "measurement" in joined:
+                repairs.append("Use the cited quantity basis or individual measurements and allowance.")
+            if "subtotal" in joined:
+                repairs.append("Preview without subtotal, then submit the computed subtotal.")
+            if "bond" in joined:
+                repairs.append("Supply all bond fields and use the rounded calculated bond.")
+            result["retry_guidance"] = ("Repeated validation errors. " + " ".join(
+                repairs or ["Correct the listed row fields using the source inventory."])
+                + " Resubmit the complete corrected rows.")
+        if self.failure_count >= 4:
+            # Keep the error details available, but do not repeatedly return large frames.
+            result["tdp"] = []
+            result["retry_limit"] = ("Repeated failure circuit open. Change the proposal to resolve "
+                                     "the listed errors. A valid proposal will close the circuit. "
+                                     "Eight identical failed attempts stop the run.")
+        return result
+
     async def submit(self, payload):
+        # Every attempt invalidates the active certificate. The last valid proposal
+        # remains available for comparison and can be explicitly resubmitted.
         self.accepted = None
         self.checked = False
         self.reason = "Correct the last schedule_reconcile errors and resubmit all rows."
+        if isinstance(payload, dict) and payload.get("restore_last_valid") is True:
+            if set(payload) != {"restore_last_valid"} or self.last_payload is None:
+                return json.dumps(dict(ok=False, errors=["No restorable proposal, or extra restore fields."], tdp=[]))
+            payload = deepcopy(self.last_payload)
+        raw_rows = payload.get("rows") if isinstance(payload, dict) else None
         try:
-            if not self.packet or not isinstance(payload,dict) or not isinstance(payload.get("rows"),list):
+            proposal = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+            self.identical_failures = self.identical_failures + 1 if proposal == self.failed_proposal else 0
+            if self.identical_failures >= 7:
+                await self.session.log("schedule stopped after eight identical failed proposals")
+                raise ReconciliationStopped("Repeated identical failed reconciliation. Correct the source proposal and rerun.")
+            if self.failure_count >= 4 and proposal == self.failed_proposal and self.circuit_response:
+                await self.session.log("schedule repeated proposal circuit open")
+                return json.dumps(self.circuit_response, separators=(",", ":"))
+            if not self.packet or not isinstance(raw_rows, list):
                 raise ValueError("missing inventory or rows")
-            if len(payload["rows"]) > 200:
+            if len(raw_rows) > 200:
                 raise ValueError("too many rows")
-            rows = [self.price(r) for r in payload["rows"]]
-            result = calculate(self.packet["inventory"], dict(payload,rows=rows),
-                               specs=plan_specifications(self.packet.get("plan", {})))
+            rows, errors = [], []
+            for index, row in enumerate(raw_rows):
+                ident = row.get("id", "?") if isinstance(row, dict) else "?"
+                try:
+                    rows.append(self.price(row))
+                except (ArithmeticError, ValueError, TypeError, KeyError, RecursionError) as exc:
+                    errors.append(f"rows[{index}] id={str(ident)[:128]}: {str(exc)[:200]}")
+            if errors:
+                result = dict(ok=False, errors=errors, subtotal=None, tdp=[])
+            else:
+                evidence = {}
+                if "quantity_bases" in self.packet:
+                    evidence = dict(quantity_bases=self.packet["quantity_bases"],
+                                    allow_round_up=quantity_round_up_requested(self.session.instruction))
+                result = calculate(self.packet["inventory"], dict(payload, rows=rows),
+                                   specs=plan_specifications(self.packet.get("plan", {})), **evidence)
+                # Calculator errors identify indexes; attach source row IDs for direct repair.
+                def with_id(error):
+                    match = re.match(r"rows\[(\d+)\]:", error)
+                    if match and int(match.group(1)) < len(rows):
+                        ident = str(rows[int(match.group(1))].get("id", "?"))[:128]
+                        return error[:match.end()-1] + f" id={ident}:" + error[match.end():]
+                    return error
+                result["errors"] = [with_id(e) for e in result["errors"]]
             if self.bond and not result.get("bond"):
                 result["errors"].append("Provide bond_base, bond_factor, bond_increment and bond.")
                 result["ok"] = False
             if result["ok"] and result["tdp"] and result["subtotal"] is not None:
-                self.accepted = result
-            await self.session.log(f"schedule reconciliation rows={len(rows)} "
+                if self.last_valid is not None:
+                    old = {r.get("id"): r for r in self.last_rows}
+                    new = {r.get("id"): r for r in raw_rows}
+                    changed = sorted(str(k) for k in old.keys() | new.keys() if old.get(k) != new.get(k))
+                    if changed or self.last_valid["subtotal"] != result["subtotal"]:
+                        result["previous_valid"] = {"subtotal": self.last_valid["subtotal"],
+                                                    "bond": self.last_valid.get("bond")}
+                        result["changed_ids"] = changed
+                self.accepted = deepcopy(result)
+                self.last_valid = deepcopy(result)
+                self.last_rows = deepcopy(raw_rows)
+                self.last_payload = deepcopy(payload)
+                self.identical_failures = 0
+                self.failure_signature = None
+                self.failure_count = 0
+                self.failed_proposal = None
+                self.circuit_response = None
+            else:
+                if not result["errors"]:
+                    result["errors"].append("No complete TDP frame or subtotal was produced.")
+                result = self.record_failure(result, raw_rows)
+                self.failed_proposal = proposal
+                self.circuit_response = deepcopy(result) if self.failure_count >= 4 else None
+            await self.session.log(f"schedule reconciliation rows={len(raw_rows)} "
                                    f"frames={len(result['tdp'])} accepted={bool(self.accepted)}")
             return json.dumps(result, separators=(",",":"))
-        except (ArithmeticError,ValueError,TypeError,KeyError,RecursionError) as exc:
+        except (ArithmeticError, ValueError, TypeError, KeyError, RecursionError) as exc:
             await self.session.log("schedule reconciliation rejected " + type(exc).__name__)
-            return "Schedule rejected. " + str(exc)[:200]
+            result = dict(ok=False, errors=["Schedule rejected: " + str(exc)[:200]], subtotal=None, tdp=[])
+            result = self.record_failure(result, raw_rows)
+            self.failed_proposal = locals().get("proposal")
+            self.circuit_response = deepcopy(result) if self.failure_count >= 4 else None
+            return json.dumps(result, separators=(",",":"))
 
     async def before_final(self):
         if self.accepted:
             self.checked = await self.verify_memo()
             if self.checked:
                 return ""
-            self.reason = ("Check the requested DOCX. Add separate paragraphs labelled Reconciled subtotal: "
-                           "$<amount> and, when required, Reconciled bond: $<amount>.")
+            self.reason = ("Check the requested DOCX. " + (self.memo_diagnostic or
+                           "Add separate paragraphs labelled Reconciled subtotal: $<amount> and, "
+                           "when required, Reconciled bond: $<amount>."))
 
         self.reminders += 1
         left = self.session.time_left()
@@ -340,14 +472,18 @@ class Gate:
         return ""
 
     async def verify_memo(self):
+        self.memo_diagnostic = ""
         if not self.word_required:
             return True
         try:
             current = await self.docx_snapshot()
             if current is None or self.initial_docs is None:
+                self.memo_diagnostic = "Document inventory could not be read. Ensure the requested DOCX is accessible."
                 return False
             changed = [p for p, stat in current.items() if self.initial_docs.get(p) != stat]
             if len(changed) != 1:
+                self.memo_diagnostic = ("Create or update exactly one requested DOCX. "
+                                        f"Found {len(changed)} changed documents.")
                 return False
             path = changed[0]
             # A single, explicitly directed output also has to be the file that changed.
@@ -355,15 +491,20 @@ class Gate:
             if (len(self.memo) == 1 and instruction.lower().count(".docx") == 1
                     and re.search(r"\b(?:save|saved|deliver|write)\s+(?:as|to|at)\s+", instruction, re.I)
                     and Path(self.session.workdir) / path != Path(self.session.workdir) / self.memo[0]):
+                self.memo_diagnostic = f"Save the updated memo at {self.memo[0]}."
                 return False
             data = await self.session.read_file(str(Path(self.session.workdir) / path))
             amounts = document_amounts(data)
-            if amounts["subtotal"] != {Decimal(self.accepted["subtotal"])}:
-                return False
-            if self.bond:
-                return amounts["bond"] == {Decimal(self.accepted["bond"])}
+            for field in (["subtotal", "bond"] if self.bond else ["subtotal"]):
+                expected = Decimal(self.accepted[field])
+                if amounts[field] != {expected}:
+                    found = ", ".join(str(v) for v in sorted(amounts[field])) or "no labelled amount"
+                    self.memo_diagnostic = (f"Set Reconciled {field}: ${expected} in the memo. "
+                                            f"Found {found}.")
+                    return False
             return True
         except Exception as exc:
+            self.memo_diagnostic = "The DOCX could not be read. Check that it is a valid Word document."
             await self.session.log("schedule memo unreadable " + type(exc).__name__)
             return False
 

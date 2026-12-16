@@ -361,6 +361,65 @@ def plan_evidence(pages, filename):
     return evidence
 
 
+# A unit identifies a dimension. The named work or capacity identifies what
+# was measured. Keep these independent when joining quantities to rates.
+_PURPOSES = {
+    'storage': r'\b(?:storage|stored\s+water|stored\s+between|reservoir\s+capacity|detention\s+(?:capacity|allocation)|retention\s+capacity|(?:detention|retention)\s+basin\s+volume|basin\s+is\s+sized\s+to\s+store)\b',
+    'excavation': r'\b(?:excavat(?:ion|e|ed|ing)|earthwork\s+cut|unclassified\s+cut)\b',
+    'fill': r'\b(?:embankment|earth\s+fill|structural\s+fill|compacted\s+fill)\b',
+    'pipe': r'\b(?:pipes?|RCP|HDPE|PVC)\b',
+    'manhole': r'\bmanholes?\b',
+    'curb inlet': r'\bcurb\s+inlets?\b',
+    'access ramp': r'\b(?:access|curb|pedestrian)\s+ramps?\b',
+}
+
+
+def quantity_purpose(text):
+    """Return a purpose only when the text identifies one unambiguous subject."""
+    found = [name for name, pattern in _PURPOSES.items() if re.search(pattern, text, re.I)]
+    return found[0] if len(found) == 1 else None
+
+
+def quantity_bases(plan, filename):
+    """Expose only independently observed measurements with stable source IDs."""
+    bases = []
+    def add(purpose, quantity, unit, source, **extra):
+        bases.append(dict(id=f'Q{len(bases)+1}', purpose=purpose, quantity=str(quantity),
+                          unit=unit, source=source, **extra))
+    for candidate in plan.get('candidates', []):
+        if candidate['kind'] in ('pipe', 'scheduled reaches'):
+            details = {k: candidate[k] for k in ('diameter_in', 'material') if k in candidate}
+            add('pipe', candidate['length_ft'], 'LF', candidate['source'], **details)
+        elif candidate['kind'] == 'manhole':
+            add('manhole', candidate['count'], 'EA', ' / '.join(
+                sorted({s['source'] for s in plan['structures']})),
+                measurements=candidate['measurements'], allowance=candidate['allowance'])
+    return bases
+
+
+def text_quantity_bases(pages, filename):
+    """Extract explicitly labeled volumes from plan notes within one clause."""
+    unit = r'(?:acre[- ]feet|acre[- ]foot|acre[- ]ft|ac[- ]ft|cubic\s+yards?|cu\.?\s*yd|CY|cubic\s+feet|cu\.?\s*ft|CF|m³|cubic\s+met(?:er|re)s?|m3)'
+    number = r'\d+(?:,\d{3})*(?:\.\d+)?'
+    result = []
+    size = 2
+    for page, text in enumerate(pages, 1):
+        for clause in re.split(r';|(?<=[.!?])\s+', ' '.join(text.split())):
+            purpose = quantity_purpose(clause)
+            if purpose is None:
+                continue
+            matches = list(re.finditer(rf'(?<![\w.])({number})\s*[- ]?\s*({unit})(?!\w)', clause, re.I))
+            if len(matches) == 1:
+                m = matches[0]
+                entry = dict(purpose=purpose, quantity=m[1].replace(',', ''),
+                             unit=m[2], source=f'{filename} p{page}')
+                size += len(json.dumps(entry, separators=(',', ':')).encode()) + 1
+                if size > MAX_PACKET or len(result) >= 100:
+                    raise ValueError('too many volume bases')
+                result.append(entry)
+    return result
+
+
 def plan_worker(filename):
     output, data = worker_setup()
     import pymupdf
@@ -374,7 +433,9 @@ def plan_worker(filename):
             if len(text) > 1_000_000 or total > 4_000_000:
                 raise ValueError("oversized plan text")
             pages.append(text)
-        worker_write(output, plan_evidence(pages, filename))
+        evidence = plan_evidence(pages, filename)
+    evidence['volume_bases'] = text_quantity_bases(pages, filename)
+    worker_write(output, evidence)
 
 
 def plan_checks(plan, rates, references):
@@ -483,6 +544,10 @@ def extract(root, instruction):
     if plans:
         plan = run_worker("--plan-worker", [plans[0].name], read_source(root, plans[0]))
         plan['candidates'] = plan_checks(plan, result['rates'], result['references'])
+        bases = quantity_bases(plan, plans[0].name)
+        for entry in plan.pop('volume_bases', []):
+            bases.append(dict(id=f'Q{len(bases)+1}', **entry))
+        result['quantity_bases'] = bases
         result['plan'] = plan
     return result
 

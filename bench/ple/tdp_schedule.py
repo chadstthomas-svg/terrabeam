@@ -6,6 +6,8 @@ The source gate supplies selected rate descriptions and source specifications
 in the stacked production integration (PR #38).
 """
 from decimal import Context, Decimal, localcontext
+from fractions import Fraction
+from source_tables import quantity_purpose
 import json
 from pathlib import Path
 import re
@@ -134,6 +136,87 @@ def _compatible_rate(description, unit, specs):
         raise ValueError("rate unit conflicts with source specification")
 
 
+# Ratios are exact in SI units. A matching dimension alone does not establish
+# that two quantities describe the same work.
+_CONVERSIONS = {
+    'EA': ('count', Fraction(1)), 'EACH': ('count', Fraction(1)),
+    'UNIT': ('count', Fraction(1)), 'COUNT': ('count', Fraction(1)),
+    'LF': ('length', Fraction(381, 1250)), 'VF': ('length', Fraction(381, 1250)),
+    'FT': ('length', Fraction(381, 1250)), 'M': ('length', Fraction(1)),
+    'CY': ('volume', Fraction(1143, 1250)**3),
+    'CU YD': ('volume', Fraction(1143, 1250)**3),
+    'CUBIC YARD': ('volume', Fraction(1143, 1250)**3),
+    'CUBIC YARDS': ('volume', Fraction(1143, 1250)**3),
+    'CF': ('volume', Fraction(381, 1250)**3),
+    'CU FT': ('volume', Fraction(381, 1250)**3),
+    'M3': ('volume', Fraction(1)), 'M³': ('volume', Fraction(1)),
+    'CU M': ('volume', Fraction(1)),
+    'ACRE FOOT': ('volume', Fraction(43560) * Fraction(381, 1250)**3),
+    'ACRE FEET': ('volume', Fraction(43560) * Fraction(381, 1250)**3),
+    'ACRE-FOOT': ('volume', Fraction(43560) * Fraction(381, 1250)**3),
+    'ACRE-FEET': ('volume', Fraction(43560) * Fraction(381, 1250)**3),
+    'AC-FT': ('volume', Fraction(43560) * Fraction(381, 1250)**3),
+    'AC FT': ('volume', Fraction(43560) * Fraction(381, 1250)**3),
+    'ACRE-FT': ('volume', Fraction(43560) * Fraction(381, 1250)**3),
+}
+
+
+def _converted(quantity, source_unit, target_unit):
+    def key(unit):
+        return ' '.join(unit.upper().split())
+    a, b = key(source_unit), key(target_unit)
+    if a == b:
+        return Fraction(quantity)
+    if a not in _CONVERSIONS or b not in _CONVERSIONS:
+        return None
+    dimension, factor = _CONVERSIONS[a]
+    other_dimension, other_factor = _CONVERSIONS[b]
+    return Fraction(quantity) * factor / other_factor if dimension == other_dimension else None
+
+
+def _quantity_basis(row, original, quantity, bases, allow_round_up=False):
+    """Require independent evidence for new or changed quantities."""
+    purpose = quantity_purpose(row.get('rate_description', ''))
+    old_purpose = quantity_purpose(original['description']) if original else None
+    if old_purpose and purpose and old_purpose != purpose:
+        raise ValueError('rate purpose conflicts with booked quantity')
+    basis_id = row.get('quantity_basis', '')
+    if basis_id:
+        matches = [b for b in bases if b.get('id') == basis_id]
+        if len(matches) != 1:
+            raise ValueError('unknown quantity basis')
+        basis = matches[0]
+        if not purpose or basis.get('purpose') != purpose:
+            raise ValueError('quantity basis purpose conflicts with rate')
+        if purpose == 'pipe':
+            desc = row.get('rate_description', '')
+            sizes = {Decimal(m) for m in re.findall(
+                r'\b(\d+(?:\.\d+)?)\s*(?:[-–]\s*)?(?:inches\b|inch\b|in\b|["″])', desc, re.I)}
+            materials = {m.lower() for m in _matches(_MATERIALS, desc)}
+            if basis.get('diameter_in') and (len(sizes) != 1 or Decimal(basis['diameter_in']) not in sizes):
+                raise ValueError('pipe diameter differs from quantity basis')
+            if basis.get('material') and (len(materials) != 1 or basis['material'].lower() not in materials):
+                raise ValueError('pipe material differs from quantity basis')
+        if row.get('measurements'):
+            if not row.get('allowance') or not basis.get('allowance'):
+                raise ValueError('measurements require a source allowance')
+            if (row['measurements'] != basis.get('measurements')
+                    or _number(row['allowance']) != _number(basis.get('allowance'))):
+                raise ValueError('measurements or allowance differ from quantity basis')
+        else:
+            converted = _converted(_number(basis['quantity']), basis['unit'], row['unit'])
+            rounded = (allow_round_up and purpose == 'pipe' and converted is not None
+                       and Fraction(quantity) == -(-converted.numerator // converted.denominator))
+            if converted != Fraction(quantity) and not rounded:
+                raise ValueError('quantity differs from independent basis')
+        return
+    if original and not row.get('measurements') and original['quantity']:
+        if _converted(_number(original['quantity']), original['unit'], row['unit']) == Fraction(quantity):
+            return
+    raise ValueError('changed or new quantity requires an independent quantity_basis')
+
+
+
 def _number(value, *, result=False):
     """Parse bounded decimal strings without accepting floats or exponents."""
     limit, scale = (500, 120) if result else (100, 30)
@@ -188,7 +271,7 @@ def _encode_frames(rows):
     return encode(rows) if rows else []
 
 
-def calculate(inventory, payload, specs=None):
+def calculate(inventory, payload, specs=None, quantity_bases=None, allow_round_up=False):
     """Return exact subtotal, optional bond, and TDP frames for a reviewed schedule.
 
     Each inventory item must be accounted for exactly once. Additions use new
@@ -218,6 +301,7 @@ def calculate(inventory, payload, specs=None):
         return out
 
     originals = {}
+    original_rows = {}
     inv_keys = {"id", "description", "quantity", "unit", "price", "amount", "source"}
     for index, row in enumerate(inventory):
         try:
@@ -235,6 +319,7 @@ def calculate(inventory, payload, specs=None):
                     _number(row[key])
             amount = _number(row["amount"])
             originals[ident] = amount
+            original_rows[ident] = row
         except ValueError as exc:
             errors.append(f"inventory[{index}]: {exc}")
 
@@ -242,7 +327,7 @@ def calculate(inventory, payload, specs=None):
     encoded = []
     subtotal = Decimal(0)
     allowed = {"id", "action", "reason", "source", "quantity", "unit", "price", "rate_description",
-               "measurements", "allowance"}
+               "measurements", "allowance", "quantity_basis"}
     required = {"id", "action", "reason", "source"}
     # The precision covers bounded products, sums, and bond multiplication.
     with localcontext(Context(prec=1024, Emin=-2000, Emax=2000)):
@@ -294,6 +379,10 @@ def calculate(inventory, payload, specs=None):
                         if row.get("allowance", "") != "":
                             raise ValueError("allowance requires measurements")
                         quantity = _number(row.get("quantity"))
+                    if quantity_bases is not None:
+                        if not isinstance(quantity_bases, list):
+                            raise ValueError("quantity bases must be a list")
+                        _quantity_basis(row, original_rows.get(ident), quantity, quantity_bases, allow_round_up)
                     amount = quantity * price
                 subtotal += amount
                 encoded.append({"row_id": ident, "status": action,
