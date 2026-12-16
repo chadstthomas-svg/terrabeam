@@ -163,3 +163,25 @@ class OutputPathTests(unittest.TestCase):
         from source_gate import requested_docx
         instruction = "Prepare this in a memo for review, dated tomorrow, saved as Client/Final memo.docx."
         self.assertEqual(requested_docx(instruction), ["Client/Final memo.docx"])
+
+
+class TestCoverage(unittest.TestCase):
+    def test_unbooked_and_related(self):
+        from source_gate import review_candidates
+        rates = [dict(id="a", description="18-inch PVC", unit="LF"),
+                 dict(id="b", description="118-inch PVC", unit="LF"),
+                 dict(id="c", description="Access ramp, asphalt", unit="SY")]
+        plan = dict(candidates=[dict(kind="pipe", material="PVC", diameter_in="18", source="sheet")],
+                    specs=[dict(kind="access ramp", material="aggregate")])
+        checks = review_candidates(dict(plan=plan,inventory=rates[1:2],rates=rates))
+        self.assertEqual(checks[0]["booked_ids"], [])
+        self.assertEqual(checks[0]["rate_candidates"], ["a"])
+        self.assertEqual(checks[1]["related_rates"], ["c"])
+
+    def test_description_comes_from_schedule(self):
+        gate = Gate(Mock(instruction="estimate"))
+        gate.packet = dict(rates=[dict(id="r", description="Pipe", price="3", unit="LF")])
+        row = dict(action="add",rate_id="r",quantity="2")
+        self.assertEqual(gate.price(row)["rate_description"],"Pipe")
+        with self.assertRaises(ValueError):
+            gate.price(dict(row, rate_description="Other"))

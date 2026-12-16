@@ -45,9 +45,50 @@ bond. Use provisional claims to get computed figures, then resubmit all rows
 with correct claims. Check the returned TDP rows and put the final subtotal
 and bond into the requested deliverable. The calculator cannot verify your
 reading of the plans or your choice of applicable rates.
+If plan data is present, inspect its candidates and coverage checks first.
+These are partial automated matches. Validate page citations, exceptions and
+scope against the original documents. Check for missing work even when no
+booked id exists. Compare exact specifications, including surface vs base
+layers. Report unmatched work explicitly in the memo where requested.
+For an excess charge use the full individual depths and allowance. Avoid
+counting a replacement as an addition or counting an existing reach twice.
 In a requested Word memo, write separate paragraphs labelled Reconciled subtotal:
 $<amount> and, when required, Reconciled bond: $<amount> for the final claims.
 """
+
+
+def review_candidates(packet):
+    """Compare observed work to inventory. Hints never authorize changes."""
+    plan = packet.get("plan", {})
+    checks = []
+    inventory = packet["inventory"]
+    rates = packet["rates"]
+    for item in plan.get("candidates", []):
+        if item["kind"] == "manhole":
+            base = [r["id"] for r in inventory if re.search(r"\bmanhole\b", r["description"], re.I)]
+            extras = [r["id"] for r in rates if r["unit"] == "VF" and
+                      re.search(r"manhole.*(?:additional|excess|beyond).*depth", r["description"], re.I)]
+            checks.append(dict(kind="manhole", booked_ids=base, base_candidate=item["candidate_rate"],
+                               supplemental_candidates=extras, verify="individual allowances and counts"))
+        if item["kind"] == "pipe":
+            pattern = (r"(?<![\d.])" + re.escape(item["diameter_in"]) +
+                       r'(?:-inch|″|")\s+' + re.escape(item["material"]) + r"\b")
+            def matching(rows):
+                return [r["id"] for r in rows if r["unit"] == "LF"
+                        and re.search(pattern, r["description"], re.I)]
+            checks.append(dict(kind="pipe", source=item["source"], booked_ids=matching(inventory),
+                               rate_candidates=matching(rates), verify="separate reach or already included"))
+    seen = set()
+    for spec in plan.get("specs", []):
+        kind = spec["kind"]
+        if kind in seen or kind == "manhole":
+            continue
+        seen.add(kind)
+        def related(rows):
+            return [r["id"] for r in rows if kind in r["description"].casefold()]
+        checks.append(dict(kind=kind, booked_ids=related(inventory), related_rates=related(rates),
+                           verify="check material, layers and type before pricing or reporting no match"))
+    return checks
 
 
 def document_amounts(data):
@@ -179,6 +220,11 @@ class Gate:
             if not booked.get("tdp") or booked["subtotal"] is None:
                 raise SourceBlocked("schedule snapshot unavailable")
             packet["booked_subtotal"] = booked["subtotal"]
+            if packet.get("plan"):
+                packet["coverage"] = review_candidates(packet)
+                await self.session.log(f"schedule plan structures={len(packet['plan']['structures'])} "
+                                       f"candidates={len(packet['plan']['candidates'])} "
+                                       f"checks={len(packet['coverage'])}")
             self.packet = packet
         except Exception as exc:
             detail = str(exc) if isinstance(exc, SourceBlocked) else type(exc).__name__
@@ -210,7 +256,7 @@ class Gate:
         if not isinstance(row, dict):
             raise ValueError("invalid row")
         row = dict(row)
-        if "price" in row or "unit" in row:
+        if {"price", "unit", "rate_description"} & row.keys():
             raise ValueError("use rate_id instead of supplying prices or units")
         rate_id = row.pop("rate_id", "")
         if row.get("action") in ("replace","add"):
@@ -220,7 +266,7 @@ class Gate:
             if re.search(r"\b(additional|excess|beyond)\b",rate["description"],re.I):
                 if not row.get("measurements") or not row.get("allowance"):
                     raise ValueError("conditional rates require measurements and allowance")
-            row.update(price=rate["price"],unit=rate["unit"])
+            row.update(price=rate["price"],unit=rate["unit"],rate_description=rate["description"])
         elif rate_id or any(row.get(k) for k in ("quantity","allowance","measurements")):
             raise ValueError("keep, flag and exclude take no price or quantity changes")
         return row
@@ -235,7 +281,8 @@ class Gate:
             if len(payload["rows"]) > 200:
                 raise ValueError("too many rows")
             rows = [self.price(r) for r in payload["rows"]]
-            result = calculate(self.packet["inventory"], dict(payload,rows=rows))
+            result = calculate(self.packet["inventory"], dict(payload,rows=rows),
+                               specs=self.packet.get("plan", {}).get("specs"))
             if self.bond and not result.get("bond"):
                 result["errors"].append("Provide bond_base, bond_factor, bond_increment and bond.")
                 result["ok"] = False
