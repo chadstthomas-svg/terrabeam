@@ -86,3 +86,22 @@ type gets at most one new attempt per stage while time permits. Truncated
 responses and tool calls fail closed. If extraction fails, the harness retains
 the existing draft. Logs include stage, attempt, length, fence count and error
 offset without copying response text.
+
+## Source-first schedule review
+
+Build the trusted static beamstore example ple_tdp for the harness platform.
+Run `python prepare_source.py focused candidate-source /path/to/ple_tdp` from
+this directory. The experimental variant assumes a numbered estimate section,
+assignment-named XLSX workbooks, one text PDF price schedule, and Python with
+openpyxl and fitz in the task environment. Unsupported priced assignments are
+reported as incomplete. Nonpricing assignments keep the existing tools.
+
+The harness reads before drafting and retains the original inventory in the
+session and system context. The schedule_reconcile tool resolves numeric unit
+prices from the published rate ID, checks coverage and submitted claims, and
+returns a TDP breakdown. A requested DOCX must contain the resulting amounts.
+This checks numeric presence, not semantic placement. Reasons, citations,
+measurements, applicability of rates, omissions from the plans and bond inputs
+remain model decisions. After three reminders or at the deadline the harness
+reports an incomplete run if reconciliation has not passed. PLE may still
+grade any files saved in the task workspace. Report audit status separately.
