@@ -25,6 +25,14 @@ class PlanEvidenceTests(unittest.TestCase):
             plan = plan_evidence(pages,'drawing.pdf')
             self.assertEqual([c['length_ft'] for c in plan_checks(plan, [], [])],expected)
 
+    def test_invalid_manhole_suppresses_partial_aggregate(self):
+        for outlet in ('90', '91'):
+            text = (self.header + f' X-1 manhole 0+00 90 — 80 '
+                    f'X-2 manhole 0+50 90 — {outlet} All manholes are 6-foot inside diameter')
+            plan = plan_evidence([text], 'drawing.pdf')
+            self.assertEqual(len(plan['structures']), 2)
+            self.assertEqual(plan_checks(plan, self.rates, []), [])
+
     def test_surface_and_reach_units(self):
         plan = plan_evidence(['Ramp surface to be 8-inch asphalt'], 'roads.pdf')
         self.assertEqual(plan['specs'][0]['material'],'asphalt')
