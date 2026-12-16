@@ -216,3 +216,71 @@ class TestCoverage(unittest.TestCase):
         self.assertEqual(gate.price(row)["rate_description"],"Pipe")
         with self.assertRaises(ValueError):
             gate.price(dict(row, rate_description="Other"))
+
+
+class TestReconciliationRetries(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        encoder = patch("tdp_schedule._encode_frames", return_value=[{"rows": []}])
+        encoder.start()
+        self.addCleanup(encoder.stop)
+        self.session = Mock(instruction="Estimate", log=AsyncMock(), time_left=Mock(return_value=420))
+        self.gate = Gate(self.session)
+        self.gate.packet = dict(inventory=[dict(id="A", description="Work", quantity="1",
+                                                 unit="EA", price="10", amount="10", source="ledger")],
+                                rates=[])
+
+    async def test_repeated_failure_breaks_and_changed_valid_proposal_recovers(self):
+        from source_gate import calculate
+        bad = dict(rows=[dict(id="A", action="keep", reason="unchanged", source="ledger")], subtotal="9")
+        with patch("source_gate.calculate", wraps=calculate) as calc:
+            for _ in range(5):
+                result = json.loads(await self.gate.submit(bad))
+            self.assertEqual(calc.call_count, 4)
+            self.assertIn("retry_limit", result)
+            self.assertEqual(result["tdp"], [])
+            self.assertIn("subtotal", result["retry_guidance"])
+            good = json.loads(await self.gate.submit(dict(bad, subtotal="10")))
+            self.assertTrue(good["ok"])
+            self.assertIsNotNone(self.gate.accepted)
+            self.assertEqual(self.gate.failure_count, 0)
+
+    async def test_failed_update_keeps_comparison_without_certifying(self):
+        good = dict(rows=[dict(id="A", action="keep", reason="unchanged", source="ledger")], subtotal="10")
+        self.assertTrue(json.loads(await self.gate.submit(good))["ok"])
+        bad = dict(rows=[dict(id="A", action="replace", rate_id="missing", reason="x", source="s")])
+        result = json.loads(await self.gate.submit(bad))
+        self.assertIn("id=A", result["errors"][0])
+        self.assertEqual(result["previous_valid"]["subtotal"], "10")
+        self.assertIsNone(self.gate.accepted)
+        self.assertIsNotNone(self.gate.last_valid)
+        self.assertIn("INCOMPLETE", await self.gate.finish("stale"))
+        self.assertTrue(json.loads(await self.gate.submit(good))["ok"])
+
+    async def test_calculator_error_names_row(self):
+        bad = dict(rows=[dict(id="wrong", action="keep", reason="x", source="s")])
+        result = json.loads(await self.gate.submit(bad))
+        self.assertTrue(any("id=wrong" in e for e in result["errors"]))
+        self.assertTrue(any("missing inventory id: A" in e for e in result["errors"]))
+
+    async def test_memo_diagnostic_shows_expected_and_found(self):
+        gate = self.gate
+        self.session.instruction = "Write as Final.docx"
+        self.session.workdir = "/work"
+        self.session.read_file = AsyncMock(return_value=memo("Reconciled subtotal: $9"))
+        gate = Gate(self.session)
+        gate.accepted = dict(subtotal="10")
+        gate.packet = {"inventory": []}
+        gate.initial_docs = {}
+        gate.docx_snapshot = AsyncMock(return_value={"/work/Final.docx": [1, 2]})
+        message = await gate.before_final()
+        self.assertIn("$10", message)
+        self.assertIn("9", message)
+
+
+class TestQuantityRoundingPermission(unittest.TestCase):
+    def test_rounding_requires_quantity_context(self):
+        from source_gate import quantity_round_up_requested
+        self.assertFalse(quantity_round_up_requested("Round up the bond to the next increment."))
+        self.assertTrue(quantity_round_up_requested("Round quantities up to whole units."))
+        self.assertTrue(quantity_round_up_requested("Use the ceiling of each measured length."))
+        self.assertFalse(quantity_round_up_requested("Round the bond up. Check quantities."))
