@@ -1,10 +1,14 @@
 import io
 import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 import zipfile
 from unittest.mock import AsyncMock, Mock, patch
 
-from source_gate import Gate, document_amounts, requested_docx
+from source_gate import Gate, _DOCX_SNAPSHOT, document_amounts, requested_docx
 
 
 def memo(text):
@@ -53,6 +57,8 @@ class TestGate(unittest.IsolatedAsyncioTestCase):
 
     async def test_claims_and_docx(self):
         gate=self.gate
+        gate.initial_docs={}
+        gate.docx_snapshot=AsyncMock(return_value={"/work/Files/Final.docx":[1, 2]})
         result=dict(ok=True,errors=[],subtotal="12.50",bond="2000",tdp=[{"rows":[]}])
         with patch("source_gate.calculate",return_value=result):
             await gate.submit({"rows":[{"id":"4.01","action":"keep"}]})
@@ -74,7 +80,9 @@ class TestGate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requested_docx('Save as Files/Final Report.docx.'), ["Files/Final Report.docx"])
         self.assertEqual(requested_docx('Prepare estimate in Input.docx and save as Output.docx.'), ["Output.docx"])
         for text in ("Reconciled subtotal -$12.50", "Reconciled subtotal ($12.50)",
-                     "Reconciled subtotal $-12.50", "Reconciled subtotal $12.50-"):
+                     "Reconciled subtotal $-12.50", "Reconciled subtotal $12.50-",
+                     "Reconciled subtotal $12.50%", "Reconciled subtotal $12.50 CR",
+                     "Reconciled subtotal $12.50 DR", "Reconciled subtotal $12.50abc"):
             self.assertFalse(document_amounts(memo(text))["subtotal"])
         self.assertFalse(document_amounts(memo("Item $12.50"))["subtotal"])
         self.assertFalse(document_amounts(memo("Subtotal $12.50. Bond $2,000."))["subtotal"])
@@ -110,6 +118,18 @@ class TestGate(unittest.IsolatedAsyncioTestCase):
             self.session.read_file.return_value=memo("Reconciled subtotal: $12.50")
             self.assertTrue(await gate.verify_memo())
 
+    async def test_any_docx_reference_requires_a_changed_document(self):
+        self.session.instruction="Deliver Final.docx"
+        gate=Gate(self.session)
+        self.assertTrue(gate.word_required)
+        gate.accepted={"subtotal":"12.50"}
+        gate.initial_docs={"/work/Final.docx":[1, 2]}
+        with patch.object(gate, "docx_snapshot", new=AsyncMock(return_value=gate.initial_docs)):
+            self.assertFalse(await gate.verify_memo())
+        with patch.object(gate, "docx_snapshot", new=AsyncMock(return_value={"/work/Final.docx":[3, 4]})):
+            self.session.read_file.return_value=memo("Reconciled subtotal: $12.50")
+            self.assertTrue(await gate.verify_memo())
+
     async def test_claim_requires_bond(self):
         with patch("source_gate.calculate",return_value=dict(ok=True,errors=[],subtotal="1",tdp=[{}])):
             answer=json.loads(await self.gate.submit({"rows":[]}))
@@ -118,6 +138,16 @@ class TestGate(unittest.IsolatedAsyncioTestCase):
 
 
 class OutputPathTests(unittest.TestCase):
+    def test_snapshot_includes_absolute_paths(self):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as external:
+            local = Path(root) / "Local.docx"
+            other = Path(external) / "External report.docx"
+            local.write_bytes(b"local")
+            other.write_bytes(b"external")
+            result = subprocess.run([sys.executable, "-I", "-c", _DOCX_SNAPSHOT, json.dumps([str(other)])],
+                                    cwd=root, capture_output=True, text=True, check=True)
+            self.assertEqual(set(json.loads(result.stdout)), {str(local), str(other)})
+
     def test_intervening_description_before_explicit_path(self):
         from source_gate import requested_docx
         instruction = "Prepare this in a memo for review, dated tomorrow, saved as Client/Final memo.docx."

@@ -75,7 +75,7 @@ def document_amounts(data):
     # separator. Negative and accounting amounts cannot certify a positive sum.
     amount = re.compile(r"\s*(?:\([A-Za-z ]{1,60}\)\s*)?(?:[:=|–—]\s*)?"
                         r"(?:USD\s*|\$\s*)?(\d{1,3}(?:,\d{3})+|\d+)"
-                        r"(\.\d+)?(?!\d|,\d|\.\d)(?!\s*[-−])", re.I)
+                        r"(\.\d+)?(?!\w|,\d|\.\d)(?!\s*(?:[-−%]|(?:CR|DR)\b))", re.I)
     values = {"subtotal": set(), "bond": set()}
     for record in records:
         for match in label.finditer(record):
@@ -113,17 +113,23 @@ class SourceBlocked(ValueError):
     """A controlled diagnostic safe to show without exposing source content."""
 
 
-_DOCX_SNAPSHOT = '''import json, os
+_DOCX_SNAPSHOT = '''import json, os, sys
 out = {}
+def record(path):
+    path = os.path.abspath(path)
+    if os.path.isfile(path) and not os.path.islink(path):
+        stat = os.stat(path)
+        out[path] = [stat.st_mtime_ns, stat.st_size]
 for base, dirs, files in os.walk("."):
     dirs[:] = [d for d in dirs if not d.startswith(".") and not os.path.islink(os.path.join(base, d))]
     for name in files:
         path = os.path.join(base, name)
         if name.lower().endswith(".docx") and not os.path.islink(path):
-            stat = os.stat(path)
-            out[os.path.relpath(path)] = [stat.st_mtime_ns, stat.st_size]
+            record(path)
             if len(out) > 200:
                 raise ValueError("too many documents")
+for path in json.loads(sys.argv[1]):
+    record(path)
 print(json.dumps(out))'''
 
 
@@ -134,8 +140,12 @@ class Gate:
         self.checked = False
         self.memo = requested_docx(session.instruction)
         self.word_required = bool(self.memo or re.search(
+            r"\.docx\b|"
             r"\b(?:word|docx)\s+(?:document|file|memo|report|letter)\b|"
             r"\b(?:as|in|a|an)\s+(?:microsoft\s+)?(?:word|docx)\b", session.instruction, re.I))
+        self.absolute_docs = [next(p for p in groups if p) for groups in re.findall(
+            r'''["'](/[^"'\n]*?\.docx)["']|(?<![\w./-])(/[^\s"'`;]+\.docx)''',
+            session.instruction, re.I)]
         self.initial_docs = None
         self.accepted = None
         self.reminders = 0
@@ -175,7 +185,7 @@ class Gate:
             self.reason = f"Source inventory unavailable ({detail}). Report this blocker. Do not certify the estimate."
             await self.session.log("schedule source blocked " + detail)
             return self.reason
-        if self.word_required and not self.memo:
+        if self.word_required:
             self.initial_docs = await self.docx_snapshot()
         await self.session.log(f"schedule source rows={len(packet['inventory'])} rates={len(packet['rates'])}")
         return GUIDE + "\n" + json.dumps(packet, separators=(",", ":"))
@@ -183,7 +193,8 @@ class Gate:
     async def docx_snapshot(self):
         """List document metadata for an unnamed Word output, without reading content."""
         try:
-            response = await self.session.exec("python3 -I -c " + shlex.quote(_DOCX_SNAPSHOT), 30)
+            response = await self.session.exec("python3 -I -c " + shlex.quote(_DOCX_SNAPSHOT)
+                                               + " " + shlex.quote(json.dumps(self.absolute_docs)), 30)
             if (not isinstance(response, dict) or response.get("truncated") or response.get("timed_out")
                     or response.get("exit_code") != 0):
                 return None
@@ -255,21 +266,14 @@ class Gate:
     async def verify_memo(self):
         if not self.word_required:
             return True
-        if len(self.memo) > 1:
-            return False
         try:
-            if self.memo:
-                path = self.memo[0]
-                if ".." in Path(path).parts:
-                    return False
-            else:
-                current = await self.docx_snapshot()
-                if current is None or self.initial_docs is None:
-                    return False
-                changed = [p for p, stat in current.items() if self.initial_docs.get(p) != stat]
-                if len(changed) != 1:
-                    return False
-                path = changed[0]
+            current = await self.docx_snapshot()
+            if current is None or self.initial_docs is None:
+                return False
+            changed = [p for p, stat in current.items() if self.initial_docs.get(p) != stat]
+            if len(changed) != 1:
+                return False
+            path = changed[0]
             data = await self.session.read_file(str(Path(self.session.workdir) / path))
             amounts = document_amounts(data)
             if amounts["subtotal"] != {Decimal(self.accepted["subtotal"])}:
