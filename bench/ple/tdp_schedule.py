@@ -198,6 +198,8 @@ def _quantity_basis(row, original, quantity, bases, allow_round_up=False):
             if basis.get('material') and (len(materials) != 1 or basis['material'].lower() not in materials):
                 raise ValueError('pipe material differs from quantity basis')
         if row.get('measurements'):
+            if not row.get('allowance') or not basis.get('allowance'):
+                raise ValueError('measurements require a source allowance')
             if (row['measurements'] != basis.get('measurements')
                     or _number(row['allowance']) != _number(basis.get('allowance'))):
                 raise ValueError('measurements or allowance differ from quantity basis')
