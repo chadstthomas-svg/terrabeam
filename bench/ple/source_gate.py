@@ -123,6 +123,15 @@ def plan_specifications(plan):
     return specs
 
 
+def quantity_round_up_requested(instruction):
+    """Require rounding language tied to quantities, independently of bond rounding."""
+    rounding = r"(?:round(?:ed|ing)?\s+up|ceiling)"
+    quantity = r"(?:quantit(?:y|ies)|measured\s+lengths?|lengths?|volumes?|counts?)"
+    return bool(re.search(rf"\b{rounding}\b[^.;\n]{{0,35}}\b{quantity}\b|"
+                          rf"\b{quantity}\b[^.;\n]{{0,35}}\b{rounding}\b",
+                          instruction, re.I))
+
+
 def document_amounts(data):
     """Read amounts directly following subtotal or bond labels in DOCX records."""
     with zipfile.ZipFile(io.BytesIO(data)) as doc:
@@ -374,9 +383,7 @@ class Gate:
                 evidence = {}
                 if self.packet.get("quantity_bases"):
                     evidence = dict(quantity_bases=self.packet.get("quantity_bases") or None,
-                                    allow_round_up=bool(re.search(
-                                        r"\b(?:round(?:ed|ing)?\s+up|ceiling)\b",
-                                        self.session.instruction, re.I)))
+                                    allow_round_up=quantity_round_up_requested(self.session.instruction))
                 result = calculate(self.packet["inventory"], dict(payload, rows=rows),
                                    specs=plan_specifications(self.packet.get("plan", {})), **evidence)
                 # Calculator errors identify indexes; attach source row IDs for direct repair.

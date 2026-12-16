@@ -275,3 +275,12 @@ class TestReconciliationRetries(unittest.IsolatedAsyncioTestCase):
         message = await gate.before_final()
         self.assertIn("$10", message)
         self.assertIn("9", message)
+
+
+class TestQuantityRoundingPermission(unittest.TestCase):
+    def test_rounding_requires_quantity_context(self):
+        from source_gate import quantity_round_up_requested
+        self.assertFalse(quantity_round_up_requested("Round up the bond to the next increment."))
+        self.assertTrue(quantity_round_up_requested("Round quantities up to whole units."))
+        self.assertTrue(quantity_round_up_requested("Use the ceiling of each measured length."))
+        self.assertFalse(quantity_round_up_requested("Round the bond up. Check quantities."))
