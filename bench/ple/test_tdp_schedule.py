@@ -211,6 +211,29 @@ class ScheduleTests(unittest.TestCase):
         self.assertFalse(check("18-inch HDPE pipe")["ok"])
         self.assertFalse(check("24-inch PVC pipe")["ok"])
 
+    def test_layer_thickness_and_pipe_shorthand(self):
+        def check(description, unit, spec):
+            rows = [row("a", "keep"), row("b", "keep"),
+                    row("c", "add", quantity="1", unit=unit, price="5",
+                        rate_description=description)]
+            with patch.object(schedule, "_encode_frames", return_value=[]):
+                return schedule.calculate(inventory(), {"rows": rows, "subtotal": "27"},
+                                          specs=[dict(source="plan", **spec)])
+        for description in ('Access ramp, 4-inch AC over 6-inch aggregate base',
+                            'Access ramp, AC 3 inches over 8 inches aggregate base',
+                            'Access ramp, 2" asphalt over 5" aggregate base',
+                            'Access ramp, asphalt 2.5″ over 7.5″ aggregate base'):
+            with self.subTest(description=description):
+                self.assertTrue(check(description, "EA", dict(kind="access ramp", material="asphalt"))["ok"])
+                self.assertFalse(check(description, "EA", dict(kind="access ramp", material="aggregate"))["ok"])
+        for description, material in (("18-inch PVC", "PVC"), ('48" HDPE', "HDPE")):
+            with self.subTest(description=description):
+                diameter = description.split('-')[0] if '-' in description else '48'
+                self.assertTrue(check(description, "LF", dict(kind="pipe", material=material,
+                                                               diameter_in=diameter))["ok"])
+                self.assertFalse(check(description, "LF", dict(kind="pipe", material=material,
+                                                                diameter_in="12"))["ok"])
+
     def test_encoder_splits_large_frames_and_checks_returned_rows(self):
         rows = [{"row_id": str(i), "status": "keep", "amount": "1", "unit": "USD"}
                 for i in range(5)]

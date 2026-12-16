@@ -23,7 +23,9 @@ _KINDS = {
     "manhole": r"\bmanholes?\b",
     "access ramp": r"\b(?:access|curb|pedestrian)\s+ramps?\b",
     "curb inlet": r"\bcurb\s+inlets?\b",
-    "pipe": r"\b(?:pipes?|RCP)\b",
+    "pipe": (r'\b(?:pipes?|RCP)\b|'
+             r'\b\d+(?:\.\d+)?\s*[-–]?\s*(?:inches\b|inch\b|in\b|["″])\s*[-–]?\s*(?:HDPE|PVC)\b|'
+             r'\b(?:HDPE|PVC)\s+\d+(?:\.\d+)?\s*[-–]?\s*(?:inches\b|inch\b|in\b|["″])'),
 }
 _MATERIALS = {
     "aggregate": r"\baggregate\b",
@@ -86,7 +88,9 @@ def _compatible_rate(description, unit, specs):
         return
     rate_materials = {m.lower() for m in _matches(_MATERIALS, description)}
     # A surface over a base describes the surface material for rate selection.
-    if re.search(r"\b(?:asphalt|AC)\s+(?:(?:pavement|surface|surfacing)\s+)?over\s+(?:\w+\s+){0,2}aggregate\b", description, re.I):
+    thickness = r'\d+(?:\.\d+)?\s*[-–]?\s*(?:inches\b|inch\b|in\b|["″])'
+    if re.search(rf"\b(?:asphalt|AC)\s+(?:(?:pavement|surface|surfacing)\s+)?"
+                 rf"(?:{thickness}\s+)?over\s+(?:{thickness}\s+)?aggregate\b", description, re.I):
         rate_materials = {"asphalt"}
     diameters = set()
     for match in re.finditer(r'\b(\d+(?:\.\d+)?)\s*(?:[-–]\s*)?(?:inches\b|inch\b|in\b|["″])', description, re.I):
