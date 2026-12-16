@@ -45,11 +45,13 @@ bond. Use provisional claims to get computed figures, then resubmit all rows
 with correct claims. Check the returned TDP rows and put the final subtotal
 and bond into the requested deliverable. The calculator cannot verify your
 reading of the plans or your choice of applicable rates.
+In a requested Word memo, write separate paragraphs labelled Reconciled subtotal:
+$<amount> and, when required, Reconciled bond: $<amount> for the final claims.
 """
 
 
 def document_amounts(data):
-    """Read visible paragraph text, including tables and split runs, without extraction."""
+    """Read amounts directly following subtotal or bond labels in DOCX records."""
     with zipfile.ZipFile(io.BytesIO(data)) as doc:
         entry = doc.getinfo("word/document.xml")
         if entry.file_size > 8000000:
@@ -59,10 +61,71 @@ def document_amounts(data):
         raise ValueError("unsupported document markup")
     root = ET.fromstring(xml)
     ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-    paragraphs = ["".join(t.text or "" for t in para.iter(ns+"t"))
-                  for para in root.iter(ns+"p")]
-    return {Decimal(n.replace(",", "")) for n in re.findall(
-        r"(?<![\d,.-])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?!\d|[.,]\d)", "\n".join(paragraphs))}
+    def paragraph(para):
+        return "".join(t.text or "" for t in para.iter(ns + "t"))
+
+    records = [paragraph(p) for p in root.iter(ns + "p")]
+    # A table label and value commonly occupy separate cells in the same row.
+    records.extend(" ".join(paragraph(p) for p in row.iter(ns + "p"))
+                   for row in root.iter(ns + "tr"))
+    label = re.compile(r"\b(?P<reconciled>reconciled\s+(?:section\s+)?)?"
+                       r"(?:(?P<subtotal>sub[ -]?total)|"
+                       r"(?P<bond>(?:rounded\s+)?bond(?:\s+(?:amount|premium|cost|total))?))\b", re.I)
+    # A sign or opening parenthesis before the amount is deliberately not a
+    # separator. Negative and accounting amounts cannot certify a positive sum.
+    amount = re.compile(r"\s*(?:\([A-Za-z ]{1,60}\)\s*)?(?:[:=|–—]\s*)?"
+                        r"(?:USD\s*|\$\s*)?(\d{1,3}(?:,\d{3})+|\d+)"
+                        r"(\.\d+)?(?!\d|,\d|\.\d)", re.I)
+    values = {"subtotal": set(), "bond": set()}
+    final = {"subtotal": set(), "bond": set()}
+    final_labels = set()
+    for record in records:
+        for match in label.finditer(record):
+            field = "subtotal" if match.group("subtotal") else "bond"
+            if match.group("reconciled"):
+                final_labels.add(field)
+            tail = record[match.end():]
+            found = amount.match(tail)
+            if found:
+                target = final if match.group("reconciled") else values
+                target[field].add(Decimal((found.group(1) + (found.group(2) or "")).replace(",", "")))
+    return {field: final[field] if field in final_labels else values[field] for field in values}
+
+
+def requested_docx(instruction):
+    """Find an explicitly named output, ignoring references to input documents."""
+    paths = []
+    marker = re.compile(
+        r"\b(?:saved?|written|write|deliver(?:ed)?|created?|produced?)\s+(?:as|to|at)\s+|"
+        r"\b(?:estimate|prepare|draft|write|complete|revise|update)\b[^;\n]{0,120}?\b(?:in|into)\s+", re.I)
+    for match in marker.finditer(instruction):
+        tail = instruction[match.end():]
+        found = re.match(r"([\"'`])(.+?\.docx)\1", tail, re.I)
+        if found:
+            paths.append(found.group(2))
+            continue
+        found = re.match(r"([^;\n\"'`]+?\.docx)\b", tail, re.I)
+        if found and not re.search(r"\.\s", found.group(1)):
+            paths.append(found.group(1).strip())
+    return list(dict.fromkeys(paths))
+
+
+class SourceBlocked(ValueError):
+    """A controlled diagnostic safe to show without exposing source content."""
+
+
+_DOCX_SNAPSHOT = '''import json, os
+out = {}
+for base, dirs, files in os.walk("."):
+    dirs[:] = [d for d in dirs if not d.startswith(".") and not os.path.islink(os.path.join(base, d))]
+    for name in files:
+        path = os.path.join(base, name)
+        if name.lower().endswith(".docx") and not os.path.islink(path):
+            stat = os.stat(path)
+            out[os.path.relpath(path)] = [stat.st_mtime_ns, stat.st_size]
+            if len(out) > 200:
+                raise ValueError("too many documents")
+print(json.dumps(out))'''
 
 
 class Gate:
@@ -70,7 +133,11 @@ class Gate:
         self.session = session
         self.packet = None
         self.checked = False
-        self.memo = re.findall(r"(?<![\w./-])[\w.-]+(?:/[\w.-]+)*\.docx\b", session.instruction, re.I)
+        self.memo = requested_docx(session.instruction)
+        self.word_required = bool(self.memo or re.search(
+            r"\b(?:word|docx)\s+(?:document|file|memo|report|letter)\b|"
+            r"\b(?:as|in|a|an)\s+(?:microsoft\s+)?(?:word|docx)\b", session.instruction, re.I))
+        self.initial_docs = None
         self.accepted = None
         self.reminders = 0
         self.reason = "A complete schedule_reconcile call is required."
@@ -82,24 +149,52 @@ class Gate:
             " | python3 -I -W ignore -c " + shlex.quote(code))
         try:
             response = await self.session.exec(command, 60)
-            if response.get("truncated") or response.get("timed_out") or response["exit_code"]:
-                raise ValueError("source read failed")
-            packet = json.loads(response["output"])
-            if not packet["inventory"] or not packet["rates"]:
-                raise ValueError("missing rows")
+            if not isinstance(response, dict):
+                raise SourceBlocked("invalid reader response")
+            if response.get("timed_out"):
+                raise SourceBlocked("reader timed out")
+            if response.get("truncated"):
+                raise SourceBlocked("reader output truncated")
+            if response.get("exit_code") != 0:
+                raise SourceBlocked("reader failed")
+            try:
+                packet = json.loads(response["output"])
+            except (ValueError, KeyError, TypeError):
+                raise SourceBlocked("invalid reader packet") from None
+            if (not isinstance(packet, dict) or not isinstance(packet.get("inventory"), list)
+                    or not isinstance(packet.get("rates"), list) or not packet["inventory"] or not packet["rates"]):
+                raise SourceBlocked("missing inventory or rates")
             booked = calculate(packet["inventory"], {"rows": [
                 dict(id=r["id"], action="keep", reason="source snapshot", source=r["source"])
                 for r in packet["inventory"]]})
             if not booked.get("tdp") or booked["subtotal"] is None:
-                raise ValueError("TDP snapshot unavailable")
+                raise SourceBlocked("schedule snapshot unavailable")
             packet["booked_subtotal"] = booked["subtotal"]
             self.packet = packet
         except Exception as exc:
-            self.reason = "Source inventory unavailable. Report this blocker. Do not certify the estimate."
-            await self.session.log("schedule source blocked " + type(exc).__name__)
+            detail = str(exc) if isinstance(exc, SourceBlocked) else type(exc).__name__
+            self.reason = f"Source inventory unavailable ({detail}). Report this blocker. Do not certify the estimate."
+            await self.session.log("schedule source blocked " + detail)
             return self.reason
+        if self.word_required and not self.memo:
+            self.initial_docs = await self.docx_snapshot()
         await self.session.log(f"schedule source rows={len(packet['inventory'])} rates={len(packet['rates'])}")
         return GUIDE + "\n" + json.dumps(packet, separators=(",", ":"))
+
+    async def docx_snapshot(self):
+        """List document metadata for an unnamed Word output, without reading content."""
+        try:
+            response = await self.session.exec("python3 -I -c " + shlex.quote(_DOCX_SNAPSHOT), 30)
+            if (not isinstance(response, dict) or response.get("truncated") or response.get("timed_out")
+                    or response.get("exit_code") != 0):
+                return None
+            files = json.loads(response["output"])
+            if not isinstance(files, dict) or len(files) > 200:
+                return None
+            return files
+        except Exception as exc:
+            await self.session.log("schedule document inventory unavailable " + type(exc).__name__)
+            return None
 
     def price(self, row):
         if not isinstance(row, dict):
@@ -148,7 +243,8 @@ class Gate:
             self.checked = await self.verify_memo()
             if self.checked:
                 return ""
-            self.reason = "Check the requested DOCX and include the reconciled subtotal and any required bond."
+            self.reason = ("Check the requested DOCX. Add separate paragraphs labelled Reconciled subtotal: "
+                           "$<amount> and, when required, Reconciled bond: $<amount>.")
 
         self.reminders += 1
         left = self.session.time_left()
@@ -158,23 +254,36 @@ class Gate:
         return ""
 
     async def verify_memo(self):
-        if ".docx" not in self.session.instruction.lower():
+        if not self.word_required:
             return True
-        if len(self.memo) != 1 or ".." in Path(self.memo[0]).parts:
+        if len(self.memo) > 1:
             return False
         try:
-            data = await self.session.read_file(str(Path(self.session.workdir) / self.memo[0]))
+            if self.memo:
+                path = self.memo[0]
+                if ".." in Path(path).parts:
+                    return False
+            else:
+                current = await self.docx_snapshot()
+                if current is None or self.initial_docs is None:
+                    return False
+                changed = [p for p, stat in current.items() if self.initial_docs.get(p) != stat]
+                if len(changed) != 1:
+                    return False
+                path = changed[0]
+            data = await self.session.read_file(str(Path(self.session.workdir) / path))
             amounts = document_amounts(data)
-            required = [Decimal(self.accepted["subtotal"])]
+            if amounts["subtotal"] != {Decimal(self.accepted["subtotal"])}:
+                return False
             if self.bond:
-                required.append(Decimal(self.accepted["bond"]))
-            return all(value in amounts for value in required)
+                return amounts["bond"] == {Decimal(self.accepted["bond"])}
+            return True
         except Exception as exc:
             await self.session.log("schedule memo unreadable " + type(exc).__name__)
             return False
 
     async def finish(self, answer):
-        if self.accepted and self.checked:
+        if self.accepted and self.checked and await self.verify_memo():
             await self.session.log("schedule submission reconciled")
             return answer
         await self.session.log("schedule submission blocked")

@@ -4,7 +4,7 @@ import unittest
 import zipfile
 from unittest.mock import AsyncMock, Mock, patch
 
-from source_gate import Gate
+from source_gate import Gate, document_amounts, requested_docx
 
 
 def memo(text):
@@ -34,10 +34,12 @@ class TestGate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((out["price"],out["unit"]),("12","LF"))
 
     async def test_no_inventory(self):
-        self.session.exec.return_value=dict(exit_code=0,truncated=True,output="{}")
+        self.session.exec.return_value=dict(exit_code=0,truncated=True,output="private source content")
         gate=Gate(self.session)
-        await gate.load()
+        reason = await gate.load()
         self.assertFalse(gate.packet)
+        self.assertIn("truncated", reason)
+        self.assertNotIn("private source content", str(self.session.log.await_args_list))
         self.assertIn("INCOMPLETE",await gate.finish("claim"))
 
     async def test_no_bypass(self):
@@ -56,11 +58,54 @@ class TestGate(unittest.IsolatedAsyncioTestCase):
             await gate.submit({"rows":[{"id":"4.01","action":"keep"}]})
         self.session.read_file.return_value=memo("112.50 and $2,000")
         self.assertTrue(await gate.before_final())
-        self.session.read_file.return_value=memo("$12.50 and $2,000.")
+        self.session.read_file.return_value=memo("Corrected section subtotal $12.50. Revised rounded bond $2,000.")
         self.assertFalse(await gate.before_final())
         self.assertEqual(await gate.finish("done"),"done")
+        self.session.read_file.return_value=memo("Subtotal $10.00. Bond $2,000. Item $12.50.")
+        self.assertIn("INCOMPLETE", await gate.finish("changed after check"))
         await gate.submit({"rows":[{"id":"4.01","action":"replace","price":"10"}]})
         self.assertIn("INCOMPLETE",await gate.finish("stale"))
+
+    def test_output_path_and_signed_amounts(self):
+        self.assertEqual(requested_docx('Read Input.docx; saved as Correspondence/Client/Memo_to_Callaway_2026-10-31.docx.'),
+                         ["Correspondence/Client/Memo_to_Callaway_2026-10-31.docx"])
+        self.assertEqual(requested_docx('Read Input.docx and save as "/tmp/Final Report.docx".'),
+                         ["/tmp/Final Report.docx"])
+        self.assertEqual(requested_docx('Save as Files/Final Report.docx.'), ["Files/Final Report.docx"])
+        for text in ("Subtotal -$12.50", "Subtotal ($12.50)", "Subtotal $-12.50"):
+            self.assertFalse(document_amounts(memo(text))["subtotal"])
+        self.assertFalse(document_amounts(memo("Item $12.50"))["subtotal"])
+        from decimal import Decimal
+        amounts = document_amounts(memo("Original subtotal $10.00. Bond $1,000. "
+                                        "Reconciled subtotal: $12.50. Reconciled bond: $2,000."))
+        self.assertEqual(amounts, {"subtotal": {Decimal("12.50")}, "bond": {Decimal("2000")}})
+        self.assertFalse(document_amounts(memo("Subtotal $12.50. Reconciled subtotal: -$12.50."))["subtotal"])
+
+    def test_table_and_split_runs(self):
+        data=io.BytesIO()
+        ns='http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+        xml=(f'<w:document xmlns:w="{ns}"><w:body><w:tbl><w:tr>'
+             '<w:tc><w:p><w:r><w:t>Sub</w:t></w:r><w:r><w:t>total</w:t></w:r></w:p></w:tc>'
+             '<w:tc><w:p><w:r><w:t>$12.50</w:t></w:r></w:p></w:tc></w:tr>'
+             '<w:tr><w:tc><w:p><w:r><w:t>Bond</w:t></w:r></w:p></w:tc>'
+             '<w:tc><w:p><w:r><w:t>$2,000</w:t></w:r></w:p></w:tc></w:tr>'
+             '</w:tbl></w:body></w:document>')
+        with zipfile.ZipFile(data, "w") as doc:
+            doc.writestr("word/document.xml", xml)
+        from decimal import Decimal
+        self.assertEqual(document_amounts(data.getvalue()),
+                         {"subtotal": {Decimal("12.50")}, "bond": {Decimal("2000")}})
+
+    async def test_unnamed_word_output_requires_a_changed_document(self):
+        self.session.instruction="Prepare a Word memo with the section subtotal."
+        gate=Gate(self.session)
+        gate.accepted={"subtotal":"12.50"}
+        gate.initial_docs={"Input.docx":[1, 2]}
+        with patch.object(gate, "docx_snapshot", new=AsyncMock(return_value={"Input.docx":[1, 2]})):
+            self.assertFalse(await gate.verify_memo())
+        with patch.object(gate, "docx_snapshot", new=AsyncMock(return_value={"Input.docx":[1, 2], "Memo.docx":[3, 4]})):
+            self.session.read_file.return_value=memo("Subtotal: $12.50")
+            self.assertTrue(await gate.verify_memo())
 
     async def test_claim_requires_bond(self):
         with patch("source_gate.calculate",return_value=dict(ok=True,errors=[],subtotal="1",tdp=[{}])):
