@@ -72,9 +72,12 @@ class TestGate(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requested_docx('Read Input.docx and save as "/tmp/Final Report.docx".'),
                          ["/tmp/Final Report.docx"])
         self.assertEqual(requested_docx('Save as Files/Final Report.docx.'), ["Files/Final Report.docx"])
-        for text in ("Subtotal -$12.50", "Subtotal ($12.50)", "Subtotal $-12.50"):
+        self.assertEqual(requested_docx('Prepare estimate in Input.docx and save as Output.docx.'), ["Output.docx"])
+        for text in ("Reconciled subtotal -$12.50", "Reconciled subtotal ($12.50)",
+                     "Reconciled subtotal $-12.50", "Reconciled subtotal $12.50-"):
             self.assertFalse(document_amounts(memo(text))["subtotal"])
         self.assertFalse(document_amounts(memo("Item $12.50"))["subtotal"])
+        self.assertFalse(document_amounts(memo("Subtotal $12.50. Bond $2,000."))["subtotal"])
         from decimal import Decimal
         amounts = document_amounts(memo("Original subtotal $10.00. Bond $1,000. "
                                         "Reconciled subtotal: $12.50. Reconciled bond: $2,000."))
@@ -85,9 +88,9 @@ class TestGate(unittest.IsolatedAsyncioTestCase):
         data=io.BytesIO()
         ns='http://schemas.openxmlformats.org/wordprocessingml/2006/main'
         xml=(f'<w:document xmlns:w="{ns}"><w:body><w:tbl><w:tr>'
-             '<w:tc><w:p><w:r><w:t>Sub</w:t></w:r><w:r><w:t>total</w:t></w:r></w:p></w:tc>'
+             '<w:tc><w:p><w:r><w:t>Reconciled Sub</w:t></w:r><w:r><w:t>total</w:t></w:r></w:p></w:tc>'
              '<w:tc><w:p><w:r><w:t>$12.50</w:t></w:r></w:p></w:tc></w:tr>'
-             '<w:tr><w:tc><w:p><w:r><w:t>Bond</w:t></w:r></w:p></w:tc>'
+             '<w:tr><w:tc><w:p><w:r><w:t>Reconciled Bond</w:t></w:r></w:p></w:tc>'
              '<w:tc><w:p><w:r><w:t>$2,000</w:t></w:r></w:p></w:tc></w:tr>'
              '</w:tbl></w:body></w:document>')
         with zipfile.ZipFile(data, "w") as doc:
@@ -104,7 +107,7 @@ class TestGate(unittest.IsolatedAsyncioTestCase):
         with patch.object(gate, "docx_snapshot", new=AsyncMock(return_value={"Input.docx":[1, 2]})):
             self.assertFalse(await gate.verify_memo())
         with patch.object(gate, "docx_snapshot", new=AsyncMock(return_value={"Input.docx":[1, 2], "Memo.docx":[3, 4]})):
-            self.session.read_file.return_value=memo("Subtotal: $12.50")
+            self.session.read_file.return_value=memo("Reconciled subtotal: $12.50")
             self.assertTrue(await gate.verify_memo())
 
     async def test_claim_requires_bond(self):

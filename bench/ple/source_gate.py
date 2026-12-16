@@ -68,48 +68,44 @@ def document_amounts(data):
     # A table label and value commonly occupy separate cells in the same row.
     records.extend(" ".join(paragraph(p) for p in row.iter(ns + "p"))
                    for row in root.iter(ns + "tr"))
-    label = re.compile(r"\b(?P<reconciled>reconciled\s+(?:section\s+)?)?"
+    label = re.compile(r"\b(?P<final>(?:reconciled|corrected|revised)\s+(?:section\s+)?)"
                        r"(?:(?P<subtotal>sub[ -]?total)|"
                        r"(?P<bond>(?:rounded\s+)?bond(?:\s+(?:amount|premium|cost|total))?))\b", re.I)
     # A sign or opening parenthesis before the amount is deliberately not a
     # separator. Negative and accounting amounts cannot certify a positive sum.
     amount = re.compile(r"\s*(?:\([A-Za-z ]{1,60}\)\s*)?(?:[:=|–—]\s*)?"
                         r"(?:USD\s*|\$\s*)?(\d{1,3}(?:,\d{3})+|\d+)"
-                        r"(\.\d+)?(?!\d|,\d|\.\d)", re.I)
+                        r"(\.\d+)?(?!\d|,\d|\.\d)(?!\s*[-−])", re.I)
     values = {"subtotal": set(), "bond": set()}
-    final = {"subtotal": set(), "bond": set()}
-    final_labels = set()
     for record in records:
         for match in label.finditer(record):
             field = "subtotal" if match.group("subtotal") else "bond"
-            if match.group("reconciled"):
-                final_labels.add(field)
             tail = record[match.end():]
             found = amount.match(tail)
             if found:
-                target = final if match.group("reconciled") else values
-                target[field].add(Decimal((found.group(1) + (found.group(2) or "")).replace(",", "")))
-    return {field: final[field] if field in final_labels else values[field] for field in values}
+                values[field].add(Decimal((found.group(1) + (found.group(2) or "")).replace(",", "")))
+    return values
 
 
 def requested_docx(instruction):
     """Find an explicitly named output, ignoring references to input documents."""
     paths = []
-    marker = re.compile(
-        r"\b(?:saved?|written|write|deliver(?:ed)?|created?|produced?)\s+(?:as|to|at)\s+|"
-        r"\b(?:estimate|prepare|draft|write|complete|revise|update)\b[^;\n]{0,120}?\b(?:in|into)\s+", re.I)
-    for match in marker.finditer(instruction):
-        tail = instruction[match.end():]
-        # A weak "in ..." match must not absorb an explicit later "saved as".
-        if marker.search(re.split(r"\.docx\b", tail, maxsplit=1, flags=re.I)[0]):
-            continue
-        found = re.match(r"([\"'`])(.+?\.docx)\1", tail, re.I)
-        if found:
-            paths.append(found.group(2))
-            continue
-        found = re.match(r"([^;\n\"'`]+?\.docx)\b", tail, re.I)
-        if found and not re.search(r"\.\s", found.group(1)):
-            paths.append(found.group(1).strip())
+    explicit = re.compile(r"\b(?:saved?|written|write|deliver(?:ed)?|created?|produced?)\s+(?:as|to|at)\s+", re.I)
+    contextual = re.compile(r"\b(?:estimate|prepare|draft|write|complete|revise|update)\b[^;\n]{0,120}?\b(?:in|into)\s+", re.I)
+    for marker in (explicit, contextual):
+        for match in marker.finditer(instruction):
+            tail = instruction[match.end():]
+            if explicit.search(re.split(r"\.docx\b", tail, maxsplit=1, flags=re.I)[0]):
+                continue
+            found = re.match(r"([\"'`])(.+?\.docx)\1", tail, re.I)
+            if found:
+                paths.append(found.group(2))
+                continue
+            found = re.match(r"([^;\n\"'`]+?\.docx)\b", tail, re.I)
+            if found and not re.search(r"\.\s", found.group(1)):
+                paths.append(found.group(1).strip())
+        if paths:
+            break
     return list(dict.fromkeys(paths))
 
 
