@@ -274,6 +274,12 @@ class Gate:
             if len(changed) != 1:
                 return False
             path = changed[0]
+            # A single, explicitly directed output also has to be the file that changed.
+            instruction = self.session.instruction
+            if (len(self.memo) == 1 and instruction.lower().count(".docx") == 1
+                    and re.search(r"\b(?:save|saved|deliver|write)\s+(?:as|to|at)\s+", instruction, re.I)
+                    and Path(self.session.workdir) / path != Path(self.session.workdir) / self.memo[0]):
+                return False
             data = await self.session.read_file(str(Path(self.session.workdir) / path))
             amounts = document_amounts(data)
             if amounts["subtotal"] != {Decimal(self.accepted["subtotal"])}:

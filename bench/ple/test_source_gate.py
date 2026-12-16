@@ -130,6 +130,17 @@ class TestGate(unittest.IsolatedAsyncioTestCase):
             self.session.read_file.return_value=memo("Reconciled subtotal: $12.50")
             self.assertTrue(await gate.verify_memo())
 
+    async def test_wrong_named_output(self):
+        self.session.instruction="Save as Client/Final.docx"
+        gate=Gate(self.session)
+        gate.accepted={"subtotal":"12.50"}
+        gate.initial_docs={}
+        self.session.read_file.return_value=memo("Reconciled subtotal: $12.50")
+        gate.docx_snapshot=AsyncMock(return_value={"/work/Other.docx":[3,4]})
+        self.assertFalse(await gate.verify_memo())
+        gate.docx_snapshot=AsyncMock(return_value={"/work/Client/Final.docx":[3,4]})
+        self.assertTrue(await gate.verify_memo())
+
     async def test_claim_requires_bond(self):
         with patch("source_gate.calculate",return_value=dict(ok=True,errors=[],subtotal="1",tdp=[{}])):
             answer=json.loads(await self.gate.submit({"rows":[]}))
