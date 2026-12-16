@@ -318,12 +318,115 @@ def pdf_rates(data, section, source, identity):
     return run_worker("--pdf-worker", [section, source, json.dumps(identity)], data)
 
 
+def plan_evidence(pages, filename):
+    """Capture measurements, not arbitrary plan text. Retain PDF page provenance."""
+    evidence = dict(structures=[], specs=[], offsets=[], slopes=[])
+    header = 'Structure Type Station Rim Elev. (ft) Invert In (ft) Invert Out (ft)'
+    number = r'(?:\d{1,3}(?:,\d{3})+|\d{1,6})(?:\.\d{1,6})?'
+    structure = re.compile(
+        rf'\b([A-Za-z]+-\d+) (.{{1,96}}?) \d+\+\d+(?:\.\d+)? '
+        rf'({number}) (?:{number}|—) ({number})(?= |$)')
+    pipe = r'(\d{1,3})(?:″|"|-inch) (RCP|HDPE|PVC) '
+    for n, page in enumerate(pages, 1):
+        text = ' '.join(page.split())
+        source = f'{filename} p{n}'
+        if header in text:
+            for key, label, rim, out in structure.findall(text.split(header, 1)[1]):
+                if not re.search(r'\bmanhole\b', label, re.I):
+                    continue
+                depth = Decimal(rim.replace(',', '')) - Decimal(out.replace(',', ''))
+                if depth > 0:
+                    evidence['structures'].append(dict(id=key, rim=rim, invert_out=out,
+                                                       depth_ft=str(depth), source=source))
+        specs = evidence['specs']
+        for diameter in re.findall(r'All manholes are (\d+(?:\.\d+)?)-foot inside diameter', text, re.I):
+            specs.append(dict(kind='manhole', diameter_in=str(Decimal(diameter)*12), source=source))
+        for style in re.findall(r'(?i:curb inlets are type) ([A-Z]\d*)\b', text):
+            specs.append(dict(kind='curb inlet', type=style, source=source))
+        for match in re.finditer(r'(?:ramp surface to be|Detail — Access Ramp.{0,140}?Surface:) '
+                                 r'\d+(?:-inch|″|") (aggregate|asphalt)\b', text, re.I):
+            specs.append(dict(kind='access ramp', material=match[1].lower(), source=source))
+        for part in text.split('•'):
+            match = re.match(pipe, part.strip(), re.I)
+            if not match:
+                continue
+            info = dict(diameter_in=match[1], material=match[2].upper(), source=source)
+            ends = re.search(rf'invert at [^;]{{1,70}}? ({number})[′\x27]?, invert at '
+                             rf'[^;]{{1,70}}? ({number})[′\x27]', part, re.I)
+            if ends:
+                evidence['offsets'].append(dict(info, start=ends[1], end=ends[2]))
+            grade = re.search(rf'invert at [^;]{{1,70}}? ({number})[′\x27]?, sloped at '
+                              r'(\d+(?:\.\d+)?)%', part, re.I)
+            if grade:
+                evidence['slopes'].append(dict(info, start=grade[1], percent=grade[2]))
+    return evidence
+
+
+def plan_worker(filename):
+    output, data = worker_setup()
+    import pymupdf
+    with pymupdf.open(stream=data, filetype='pdf') as doc:
+        if not 1 <= len(doc) <= 200:
+            raise ValueError("unsupported plan length")
+        pages, total = [], 0
+        for page in doc:
+            text = page.get_text()
+            total += len(text)
+            if len(text) > 1_000_000 or total > 4_000_000:
+                raise ValueError("oversized plan text")
+            pages.append(text)
+        worker_write(output, plan_evidence(pages, filename))
+
+
+def plan_checks(plan, rates, references):
+    """Join only unambiguous candidates. The agent must check scope and exceptions."""
+    checks = []
+    structures = plan['structures']
+    diameters = {Decimal(s['diameter_in']) for s in plan['specs'] if s['kind']=='manhole'}
+    if structures and len(diameters)==1 and len({s['id'] for s in structures}) == len(structures):
+        matches = []
+        for rate in rates:
+            m = re.search(r'manhole, (\d+)-inch dia\., depth ≤ (\d+) ft', rate['description'], re.I)
+            if m and Decimal(m[1]) in diameters and rate['unit']=='EA':
+                matches.append((rate['id'], m[2]))
+        if len(matches)==1:
+            rate, limit = matches[0]
+            depths = [s['depth_ft'] for s in structures]
+            extra = sum(max(Decimal(d)-Decimal(limit), Decimal(0)) for d in depths)
+            checks.append(dict(kind='manhole', candidate_rate=rate, count=len(depths),
+                               measurements=depths, allowance=limit, excess_ft=str(extra)))
+    for span in plan['offsets']:
+        def key(row):
+            return (row['diameter_in'], row['material'], row['start'])
+        slopes = [s for s in plan['slopes'] if key(s)==key(span)]
+        if len(slopes)!=1 or sum(key(s)==key(span) for s in plan['offsets'])!=1:
+            continue
+        drop = Decimal(span['start'].replace(',', '')) - Decimal(span['end'].replace(',', ''))
+        pct = Decimal(slopes[0]['percent'])
+        if drop > 0 and pct > 0:
+            checks.append(dict(kind='pipe', **span, slope_source=slopes[0]['source'],
+                               drop_ft=str(drop), slope_pct=str(pct), length_ft=str(drop*100/pct)))
+    groups = {}
+    sheet = None
+    for row in references:
+        name = row[0].rsplit('!', 1)[0]
+        if row[1:6] == ['Reach','From Node','To Node','Length (LF)','Diameter (in)']:
+            sheet = name
+        elif name==sheet and len(row)>=6 and all(isinstance(x,(int,float)) and x>0 for x in row[4:6]):
+            key = (sheet, row[5])
+            groups[key] = groups.get(key, Decimal(0)) + Decimal(str(row[4]))
+    for (name, diameter), length in groups.items():
+        checks.append(dict(kind='scheduled reaches', source=name, diameter_in=str(diameter),
+                           length_ft=str(length)))
+    return checks
+
+
 def extract(root, instruction):
     sections = set(re.findall(r"\bsection\s+(\d+)\b(?!\.\d)", instruction, re.I))
     if len(sections) != 1:
         raise ValueError("one numbered section required")
     section = sections.pop()
-    books, pdfs = [], []
+    books, pdfs, plans = [], [], []
     for parent, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if not d.startswith(".")]
         for filename in files:
@@ -334,6 +437,9 @@ def extract(root, instruction):
             if p.suffix.lower() == ".pdf" and re.search(
                     r"(cost|price|rate)[ _-]*(schedule|list|sheet)", p.stem, re.I):
                 pdfs.append(p)
+            elif p.suffix.lower() == ".pdf" and re.search(
+                    r"(?<!\w)" + re.escape(p.stem) + r"(?!\w)", instruction, re.I):
+                plans.append(p)
     if not 1 <= len(books) <= 8 or len(pdfs) != 1:
         raise ValueError("ambiguous or missing sources")
     if re.search(r"\.pdf\b", instruction, re.I) and not re.search(
@@ -360,12 +466,20 @@ def extract(root, instruction):
     ids = [r["id"] for r in result["rates"]]
     if not ids or len(ids) != len(set(ids)):
         raise ValueError("ambiguous or missing published prices")
+    if len(plans) > 1:
+        raise ValueError("ambiguous plan PDFs")
+    if plans:
+        plan = run_worker("--plan-worker", [plans[0].name], read_source(root, plans[0]))
+        plan['candidates'] = plan_checks(plan, result['rates'], result['references'])
+        result['plan'] = plan
     return result
 
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--pdf-worker":
         pdf_worker(sys.argv[2], sys.argv[3], json.loads(sys.argv[4]))
+    elif len(sys.argv) > 1 and sys.argv[1] == "--plan-worker":
+        plan_worker(sys.argv[2])
     elif len(sys.argv) > 1 and sys.argv[1] == "--workbook-worker":
         workbook_worker(sys.argv[2], sys.argv[3])
     else:
