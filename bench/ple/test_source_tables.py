@@ -62,9 +62,11 @@ class SourceTests(unittest.TestCase):
         refs = schedule_references("Prices per Clark County Uniform Unit Cost Schedule, effective 01/01/2026.")
         self.assertEqual(refs, {("clark county", "01/01/2026")})
         identity, = refs
-        self.assertTrue(matches_schedule("CLARK COUNTY\nUNIFORM UNIT COST SCHEDULE\n01/01/2026", identity))
-        self.assertFalse(matches_schedule("Other County Uniform Unit Cost Schedule 01/01/2026", identity))
-        self.assertFalse(matches_schedule("Clark County Uniform Unit Cost Schedule 01/01/2025", identity))
+        self.assertTrue(matches_schedule("CLARK COUNTY\nUNIFORM UNIT COST SCHEDULE\nEffective Date: 01/01/2026", identity))
+        self.assertFalse(matches_schedule("Other County Uniform Unit Cost Schedule Effective 01/01/2026", identity))
+        self.assertFalse(matches_schedule("Clark County Uniform Unit Cost Schedule Effective 01/01/2025", identity))
+        self.assertFalse(matches_schedule("Clark County Uniform Unit Cost Schedule Effective 01/01/2027 "
+                                          "Supersedes 01/01/2026", identity))
 
     def test_invalid_pdf_worker_fails_closed(self):
         with self.assertRaisesRegex(ValueError, "invalid, mismatched, or oversized"):

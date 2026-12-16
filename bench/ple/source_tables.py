@@ -57,7 +57,9 @@ def schedule_references(text):
 def matches_schedule(text, identity):
     normalized = re.sub(r"[^a-z0-9]+", " ", text.casefold())
     jurisdiction, date = identity
-    return jurisdiction in normalized and "uniform unit cost schedule" in normalized and date in text
+    effective = re.search(r"\beffective(?:\s+date)?\s*:?\s*(\d{2}/\d{2}/\d{4})", text, re.I)
+    return (jurisdiction in normalized and "uniform unit cost schedule" in normalized
+            and effective is not None and effective[1] == date)
 
 
 def number(value):
