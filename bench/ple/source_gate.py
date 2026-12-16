@@ -100,6 +100,9 @@ def requested_docx(instruction):
         r"\b(?:estimate|prepare|draft|write|complete|revise|update)\b[^;\n]{0,120}?\b(?:in|into)\s+", re.I)
     for match in marker.finditer(instruction):
         tail = instruction[match.end():]
+        # A weak "in ..." match must not absorb an explicit later "saved as".
+        if marker.search(re.split(r"\.docx\b", tail, maxsplit=1, flags=re.I)[0]):
+            continue
         found = re.match(r"([\"'`])(.+?\.docx)\1", tail, re.I)
         if found:
             paths.append(found.group(2))

@@ -112,3 +112,10 @@ class TestGate(unittest.IsolatedAsyncioTestCase):
             answer=json.loads(await self.gate.submit({"rows":[]}))
         self.assertFalse(answer["ok"])
         self.assertIsNone(self.gate.accepted)
+
+
+class OutputPathTests(unittest.TestCase):
+    def test_intervening_description_before_explicit_path(self):
+        from source_gate import requested_docx
+        instruction = "Prepare this in a memo for review, dated tomorrow, saved as Client/Final memo.docx."
+        self.assertEqual(requested_docx(instruction), ["Client/Final memo.docx"])
