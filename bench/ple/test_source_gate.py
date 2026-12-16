@@ -1,0 +1,218 @@
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from unittest.mock import AsyncMock, Mock, patch
+
+from source_gate import Gate, _DOCX_SNAPSHOT, document_amounts, requested_docx
+
+
+def memo(text):
+    file = io.BytesIO()
+    with zipfile.ZipFile(file,"w") as doc:
+        doc.writestr("word/document.xml", '<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:r><w:t>'+text+'</w:t></w:r></w:p>')
+    return file.getvalue()
+
+
+class TestGate(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.session = Mock(instruction="Estimate Section 4 bond in Files/Final.docx",workdir="/work",
+                            log=AsyncMock(),read_file=AsyncMock(),exec=AsyncMock())
+        self.session.time_left.return_value = 420
+        self.gate = Gate(self.session)
+        self.gate.packet = dict(inventory=[dict(id="4.01",source="book!1")],
+            rates=[dict(id="4.02",price="12",unit="LF",description="Extra length beyond standard"),
+                   dict(id="4.03",price="Actual, minimum",unit="EA",description="Connector")])
+
+    def test_rates(self):
+        row=dict(id="4.01",action="replace",rate_id="4.02",quantity="2")
+        for bad in (row,dict(row,price="0"),dict(row,rate_id="4.03"),dict(row,rate_id="unknown")):
+            with self.assertRaises(ValueError):
+                self.gate.price(bad)
+        row.pop("quantity")
+        out=self.gate.price(dict(row,measurements=["3","4"],allowance="2"))
+        self.assertEqual((out["price"],out["unit"]),("12","LF"))
+
+    async def test_no_inventory(self):
+        self.session.exec.return_value=dict(exit_code=0,truncated=True,output="private source content")
+        gate=Gate(self.session)
+        reason = await gate.load()
+        self.assertFalse(gate.packet)
+        self.assertIn("truncated", reason)
+        self.assertNotIn("private source content", str(self.session.log.await_args_list))
+        self.assertIn("INCOMPLETE",await gate.finish("claim"))
+
+    async def test_no_bypass(self):
+        gate=self.gate
+        for _ in range(3):
+            self.assertTrue(await gate.before_final())
+        self.assertFalse(await gate.before_final())
+        self.assertIn("INCOMPLETE",await gate.finish("done"))
+        gate.accepted={"subtotal":"10","bond":"2000"}
+        self.assertIn("INCOMPLETE",await gate.finish("cut off"))
+
+    async def test_claims_and_docx(self):
+        gate=self.gate
+        gate.initial_docs={}
+        gate.docx_snapshot=AsyncMock(return_value={"/work/Files/Final.docx":[1, 2]})
+        result=dict(ok=True,errors=[],subtotal="12.50",bond="2000",tdp=[{"rows":[]}])
+        with patch("source_gate.calculate",return_value=result):
+            await gate.submit({"rows":[{"id":"4.01","action":"keep"}]})
+        self.session.read_file.return_value=memo("112.50 and $2,000")
+        self.assertTrue(await gate.before_final())
+        self.session.read_file.return_value=memo("Corrected section subtotal $12.50. Revised rounded bond $2,000.")
+        self.assertFalse(await gate.before_final())
+        self.assertEqual(await gate.finish("done"),"done")
+        self.session.read_file.return_value=memo("Subtotal $10.00. Bond $2,000. Item $12.50.")
+        self.assertIn("INCOMPLETE", await gate.finish("changed after check"))
+        await gate.submit({"rows":[{"id":"4.01","action":"replace","price":"10"}]})
+        self.assertIn("INCOMPLETE",await gate.finish("stale"))
+
+    def test_output_path_and_signed_amounts(self):
+        self.assertEqual(requested_docx('Read Input.docx; saved as Correspondence/Client/Memo_to_Callaway_2026-10-31.docx.'),
+                         ["Correspondence/Client/Memo_to_Callaway_2026-10-31.docx"])
+        self.assertEqual(requested_docx('Read Input.docx and save as "/tmp/Final Report.docx".'),
+                         ["/tmp/Final Report.docx"])
+        self.assertEqual(requested_docx('Save as Files/Final Report.docx.'), ["Files/Final Report.docx"])
+        self.assertEqual(requested_docx('Prepare estimate in Input.docx and save as Output.docx.'), ["Output.docx"])
+        for text in ("Reconciled subtotal -$12.50", "Reconciled subtotal ($12.50)",
+                     "Reconciled subtotal $-12.50", "Reconciled subtotal $12.50-",
+                     "Reconciled subtotal $12.50%", "Reconciled subtotal $12.50 CR",
+                     "Reconciled subtotal $12.50 DR", "Reconciled subtotal $12.50abc"):
+            self.assertFalse(document_amounts(memo(text))["subtotal"])
+        self.assertFalse(document_amounts(memo("Item $12.50"))["subtotal"])
+        self.assertFalse(document_amounts(memo("Subtotal $12.50. Bond $2,000."))["subtotal"])
+        from decimal import Decimal
+        amounts = document_amounts(memo("Original subtotal $10.00. Bond $1,000. "
+                                        "Reconciled subtotal: $12.50. Reconciled bond: $2,000."))
+        self.assertEqual(amounts, {"subtotal": {Decimal("12.50")}, "bond": {Decimal("2000")}})
+        self.assertFalse(document_amounts(memo("Subtotal $12.50. Reconciled subtotal: -$12.50."))["subtotal"])
+
+    def test_table_and_split_runs(self):
+        data=io.BytesIO()
+        ns='http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+        xml=(f'<w:document xmlns:w="{ns}"><w:body><w:tbl><w:tr>'
+             '<w:tc><w:p><w:r><w:t>Reconciled Sub</w:t></w:r><w:r><w:t>total</w:t></w:r></w:p></w:tc>'
+             '<w:tc><w:p><w:r><w:t>$12.50</w:t></w:r></w:p></w:tc></w:tr>'
+             '<w:tr><w:tc><w:p><w:r><w:t>Reconciled Bond</w:t></w:r></w:p></w:tc>'
+             '<w:tc><w:p><w:r><w:t>$2,000</w:t></w:r></w:p></w:tc></w:tr>'
+             '</w:tbl></w:body></w:document>')
+        with zipfile.ZipFile(data, "w") as doc:
+            doc.writestr("word/document.xml", xml)
+        from decimal import Decimal
+        self.assertEqual(document_amounts(data.getvalue()),
+                         {"subtotal": {Decimal("12.50")}, "bond": {Decimal("2000")}})
+
+    def test_separate_table_rows_do_not_associate_labels_with_amounts(self):
+        data = io.BytesIO()
+        ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        xml = (f'<w:document xmlns:w="{ns}"><w:body><w:tbl>'
+               '<w:tr><w:tc><w:p><w:r><w:t>Reconciled bond</w:t></w:r></w:p></w:tc></w:tr>'
+               '<w:tr><w:tc><w:p><w:r><w:t>$2,000</w:t></w:r></w:p></w:tc></w:tr>'
+               '</w:tbl></w:body></w:document>')
+        with zipfile.ZipFile(data, "w") as doc:
+            doc.writestr("word/document.xml", xml)
+        self.assertEqual(document_amounts(data.getvalue()), {"subtotal": set(), "bond": set()})
+
+    async def test_unnamed_word_output_requires_a_changed_document(self):
+        self.session.instruction="Prepare a Word memo with the section subtotal."
+        gate=Gate(self.session)
+        gate.accepted={"subtotal":"12.50"}
+        gate.initial_docs={"Input.docx":[1, 2]}
+        with patch.object(gate, "docx_snapshot", new=AsyncMock(return_value={"Input.docx":[1, 2]})):
+            self.assertFalse(await gate.verify_memo())
+        with patch.object(gate, "docx_snapshot", new=AsyncMock(return_value={"Input.docx":[1, 2], "Memo.docx":[3, 4]})):
+            self.session.read_file.return_value=memo("Reconciled subtotal: $12.50")
+            self.assertTrue(await gate.verify_memo())
+
+    async def test_any_docx_reference_requires_a_changed_document(self):
+        self.session.instruction="Deliver Final.docx"
+        gate=Gate(self.session)
+        self.assertTrue(gate.word_required)
+        gate.accepted={"subtotal":"12.50"}
+        gate.initial_docs={"/work/Final.docx":[1, 2]}
+        with patch.object(gate, "docx_snapshot", new=AsyncMock(return_value=gate.initial_docs)):
+            self.assertFalse(await gate.verify_memo())
+        with patch.object(gate, "docx_snapshot", new=AsyncMock(return_value={"/work/Final.docx":[3, 4]})):
+            self.session.read_file.return_value=memo("Reconciled subtotal: $12.50")
+            self.assertTrue(await gate.verify_memo())
+
+    async def test_wrong_named_output(self):
+        self.session.instruction="Save as Client/Final.docx"
+        gate=Gate(self.session)
+        gate.accepted={"subtotal":"12.50"}
+        gate.initial_docs={}
+        self.session.read_file.return_value=memo("Reconciled subtotal: $12.50")
+        gate.docx_snapshot=AsyncMock(return_value={"/work/Other.docx":[3,4]})
+        self.assertFalse(await gate.verify_memo())
+        gate.docx_snapshot=AsyncMock(return_value={"/work/Client/Final.docx":[3,4]})
+        self.assertTrue(await gate.verify_memo())
+
+    async def test_claim_requires_bond(self):
+        with patch("source_gate.calculate",return_value=dict(ok=True,errors=[],subtotal="1",tdp=[{}])):
+            answer=json.loads(await self.gate.submit({"rows":[]}))
+        self.assertFalse(answer["ok"])
+        self.assertIsNone(self.gate.accepted)
+
+
+class OutputPathTests(unittest.TestCase):
+    def test_snapshot_includes_absolute_paths(self):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as external:
+            local = Path(root) / "Local.docx"
+            other = Path(external) / "External report.docx"
+            local.write_bytes(b"local")
+            other.write_bytes(b"external")
+            result = subprocess.run([sys.executable, "-I", "-c", _DOCX_SNAPSHOT, json.dumps([str(other)])],
+                                    cwd=root, capture_output=True, text=True, check=True)
+            self.assertEqual(set(json.loads(result.stdout)), {str(local), str(other)})
+
+    def test_intervening_description_before_explicit_path(self):
+        from source_gate import requested_docx
+        instruction = "Prepare this in a memo for review, dated tomorrow, saved as Client/Final memo.docx."
+        self.assertEqual(requested_docx(instruction), ["Client/Final memo.docx"])
+
+
+class TestCoverage(unittest.TestCase):
+    def test_scheduled_reaches_and_uncandidated_manholes(self):
+        from source_gate import review_candidates, plan_specifications
+        inventory = [dict(id="a", description="18-inch PVC pipe", unit="LF", quantity="40.5"),
+                     dict(id="b", description="18-inch PVC pipe", unit="LF", quantity="9.5"),
+                     dict(id="c", description="118-inch PVC pipe", unit="LF", quantity="100")]
+        rates = [dict(id="r", description="18-inch PVC pipe", unit="LF"),
+                 dict(id="m", description="Manhole, 48-inch", unit="EA")]
+        plan = dict(specs=[dict(kind="manhole", diameter_in="48", source="plan")],
+                    candidates=[dict(kind="scheduled reaches", source="sheet", diameter_in="18", length_ft="55"),
+                                dict(kind="pipe", source="plan", diameter_in="18", material="PVC")])
+        checks = review_candidates(dict(plan=plan, inventory=inventory, rates=rates))
+        reaches = next(c for c in checks if c["kind"] == "scheduled reaches")
+        self.assertEqual(reaches["booked_ids"], ["a", "b"])
+        self.assertEqual(reaches["booked_length_ft"], "50.0")
+        self.assertEqual(reaches["rate_candidates"], ["r"])
+        self.assertEqual(checks[-1]["related_rates"], ["m"])
+        specs = plan_specifications(plan)
+        self.assertEqual(specs[1], dict(kind="pipe", source="sheet", diameter_in="18"))
+        self.assertEqual(specs[2], dict(kind="pipe", source="plan", diameter_in="18", material="PVC"))
+
+    def test_unbooked_and_related(self):
+        from source_gate import review_candidates
+        rates = [dict(id="a", description="18-inch PVC", unit="LF"),
+                 dict(id="b", description="118-inch PVC", unit="LF"),
+                 dict(id="c", description="Access ramp, asphalt", unit="SY")]
+        plan = dict(candidates=[dict(kind="pipe", material="PVC", diameter_in="18", source="sheet")],
+                    specs=[dict(kind="access ramp", material="aggregate")])
+        checks = review_candidates(dict(plan=plan,inventory=rates[1:2],rates=rates))
+        self.assertEqual(checks[0]["booked_ids"], [])
+        self.assertEqual(checks[0]["rate_candidates"], ["a"])
+        self.assertEqual(checks[1]["related_rates"], ["c"])
+
+    def test_description_comes_from_schedule(self):
+        gate = Gate(Mock(instruction="estimate"))
+        gate.packet = dict(rates=[dict(id="r", description="Pipe", price="3", unit="LF")])
+        row = dict(action="add",rate_id="r",quantity="2")
+        self.assertEqual(gate.price(row)["rate_description"],"Pipe")
+        with self.assertRaises(ValueError):
+            gate.price(dict(row, rate_description="Other"))

@@ -60,3 +60,51 @@ file edit. Shell writes and remote operations can go unrecognized. At most eight
 reminders are issued. For assignments naming output/ the review checks for at
 least one nonempty file there. Format, content and remote delivery require the
 agent to verify them separately. No submission is rejected automatically.
+
+## Automatic schedule review (experimental F arm)
+
+With the companion schedule_audit.py installed in this directory, run
+`python prepare_schedule.py focused candidate-f` using the same focused input
+as C. Install the generated files with the original dependencies. The harness
+keeps C's evidence tool and routes from the assignment only. A cost objective
+alone does not trigger a pricing review. The routing rules target English USD
+price schedules and may miss other phrasings.
+
+For priced work the harness requests a source inventory and a separate draft
+transcription automatically before accepting the first final answer. The
+deterministic audit checks the draft against the first inventory. Its feedback
+gets one revision cycle inside the original time and output limits. Near the
+deadline the harness keeps the draft. Logs distinguish computed, unresolved,
+incomplete and skipped checks. Both extractions are model supplied. An item
+missing from both, an invented quote or a mistaken reading of a drawing can
+survive this check. Scores must be measured on the final submitted files.
+
+Extraction uses a separate system message and treats the original assignment
+as reference data. One explicitly labeled JSON fence may be surrounded by
+prose without competing arrays or objects. Invalid JSON or a wrong top-level
+type gets at most one new attempt per stage while time permits. Truncated
+responses and tool calls fail closed. If extraction fails, the harness retains
+the existing draft. Logs include stage, attempt, length, fence count and error
+offset without copying response text.
+
+## Source-first schedule review
+
+Build the trusted static beamstore example ple_tdp for the harness platform.
+Run `python prepare_source.py focused candidate-source /path/to/ple_tdp` from
+this directory. The experimental variant assumes a numbered estimate section,
+assignment-named XLSX workbooks, one text PDF price schedule, and Python with
+openpyxl and fitz in the task environment. Unsupported priced assignments are
+reported as incomplete. Nonpricing assignments keep the existing tools.
+
+The harness reads before drafting and retains the original inventory in the
+session and system context. The schedule_reconcile tool resolves numeric unit
+prices from the published rate ID, checks coverage and submitted claims, and
+returns a TDP breakdown. A requested DOCX must contain the resulting amounts.
+For DOCX tables, put each final label and its amount in the same row, such as
+“Reconciled bond” in the first cell and “$2,000” in the next cell. Separate
+label and amount rows are unsupported because their association is ambiguous.
+This checks labeled numeric presence, not semantic placement. Reasons, citations,
+measurements, applicability of rates, omissions from the plans and bond inputs
+remain model decisions. After three reminders or at the deadline the harness
+reports an incomplete run if reconciliation has not passed. PLE may still
+grade any files saved in the task workspace. Report audit status separately.
