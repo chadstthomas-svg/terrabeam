@@ -193,6 +193,24 @@ class ScheduleTests(unittest.TestCase):
         self.assertFalse(check('48-inch rcp pipe', "LF",
                                dict(kind="pipe", material="RCP", diameter_in="60"))["ok"])
 
+    def test_pipe_materials_and_multiple_source_facts(self):
+        specs = [dict(kind="pipe", material="PVC", diameter_in="18", source="profile"),
+                 dict(kind="pipe", material="HDPE", diameter_in="24", source="detail"),
+                 dict(kind="pipe", diameter_in="18", source="reach"),
+                 dict(kind="pipe", diameter_in="36", source="other reach")]
+        def check(description):
+            rows = [row("a", "keep"), row("b", "keep"),
+                    row("c", "add", quantity="1", unit="LF", price="5",
+                        rate_description=description)]
+            with patch.object(schedule, "_encode_frames", return_value=[]):
+                return schedule.calculate(inventory(), {"rows": rows, "subtotal": "27"}, specs=specs)
+        self.assertTrue(check("18-inch pvc pipe")["ok"])
+        self.assertTrue(check("24-inch HDPE pipe")["ok"])
+        self.assertTrue(check("36-inch pipe")["ok"])
+        self.assertFalse(check("48-inch PVC pipe")["ok"])
+        self.assertFalse(check("18-inch HDPE pipe")["ok"])
+        self.assertFalse(check("24-inch PVC pipe")["ok"])
+
     def test_encoder_splits_large_frames_and_checks_returned_rows(self):
         rows = [{"row_id": str(i), "status": "keep", "amount": "1", "unit": "USD"}
                 for i in range(5)]
