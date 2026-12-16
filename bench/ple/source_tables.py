@@ -364,7 +364,7 @@ def plan_evidence(pages, filename):
 # A unit identifies a dimension. The named work or capacity identifies what
 # was measured. Keep these independent when joining quantities to rates.
 _PURPOSES = {
-    'storage': r'\b(?:storage|stored\s+water|reservoir\s+capacity|detention\s+capacity|retention\s+capacity)\b',
+    'storage': r'\b(?:storage|stored\s+water|stored\s+between|reservoir\s+capacity|detention\s+(?:capacity|allocation)|retention\s+capacity|(?:detention|retention)\s+basin\s+volume|basin\s+is\s+sized\s+to\s+store)\b',
     'excavation': r'\b(?:excavat(?:ion|e|ed|ing)|earthwork\s+cut|unclassified\s+cut)\b',
     'fill': r'\b(?:embankment|earth\s+fill|structural\s+fill|compacted\s+fill)\b',
     'pipe': r'\b(?:pipes?|RCP|HDPE|PVC)\b',
@@ -402,16 +402,21 @@ def text_quantity_bases(pages, filename):
     unit = r'(?:acre[- ]feet|acre[- ]foot|acre[- ]ft|ac[- ]ft|cubic\s+yards?|cu\.?\s*yd|CY|cubic\s+feet|cu\.?\s*ft|CF|m³|cubic\s+met(?:er|re)s?|m3)'
     number = r'\d+(?:,\d{3})*(?:\.\d+)?'
     result = []
+    size = 2
     for page, text in enumerate(pages, 1):
-        for clause in re.split(r'[;\n]|(?<=[.!?])\s+', text):
+        for clause in re.split(r';|(?<=[.!?])\s+', ' '.join(text.split())):
             purpose = quantity_purpose(clause)
             if purpose is None:
                 continue
             matches = list(re.finditer(rf'(?<![\w.])({number})\s*[- ]?\s*({unit})(?!\w)', clause, re.I))
             if len(matches) == 1:
                 m = matches[0]
-                result.append(dict(purpose=purpose, quantity=m[1].replace(',', ''),
-                                   unit=m[2], source=f'{filename} p{page}'))
+                entry = dict(purpose=purpose, quantity=m[1].replace(',', ''),
+                             unit=m[2], source=f'{filename} p{page}')
+                size += len(json.dumps(entry, separators=(',', ':')).encode()) + 1
+                if size > MAX_PACKET or len(result) >= 100:
+                    raise ValueError('too many volume bases')
+                result.append(entry)
     return result
 
 
