@@ -15,7 +15,7 @@ def generate(src, dst, binary):
     path = dst/"serve.py"
     code = path.read_text()
     for old,new in [
-        ("import schedule_review", "import schedule_review\nfrom source_gate import Gate, schema as source_schema"),
+        ("import schedule_review", "import schedule_review\nfrom source_gate import Gate, ReconciliationStopped, schema as source_schema"),
         ("    self.schedule_checked = False", "    self.source_gate = None\n    self.schedule_checked = False"),
         ("    mcp = await self.connect_mcp()", """    if self.schedule_enabled:
       self.source_gate = Gate(self.session)
@@ -31,7 +31,11 @@ def generate(src, dst, binary):
         ("          if text:\n            review = await schedule_review.check_before_submit(self, text, visible)",
          "          if self.source_gate:\n            review = await self.source_gate.before_final()"),
         ("  return await Agent(session).run()", """  agent = Agent(session)
-  answer = await agent.run()
+  try:
+    answer = await agent.run()
+  except ReconciliationStopped as exc:
+    session.final_message = "INCOMPLETE. " + str(exc)
+    return session.final_message
   return await agent.source_gate.finish(answer) if agent.source_gate else answer"""),
         ('f"evidence arm=f','f"evidence arm=source'),
     ]:
