@@ -450,10 +450,11 @@ class Gate:
         return json.dumps(result, separators=(",", ":"))
 
     async def submit(self, payload):
+        if self.terminal_result is not None and not self.recovering:
+            return json.dumps(dict(ok=False, errors=["A terminal outcome has already been delivered."], tdp=[]))
         # Preserve the actual model-written document before any retry can edit it.
         if not self.recovering:
             await self.checkpoint_memo()
-            self.terminal_result = None
         # Every attempt invalidates the active certificate. The previous valid
         # proposal can be explicitly revalidated.
         self.accepted = None
@@ -542,30 +543,57 @@ class Gate:
             self.circuit_response = deepcopy(result) if self.failure_count >= 4 else None
             return json.dumps(result, separators=(",",":"))
 
+    def intended_memo_path(self, path):
+        """Keep retries on the requested output and the original checkpoint path."""
+        actual = Path(self.session.workdir) / path
+        if self.memo_checkpoint and actual != Path(self.session.workdir) / self.memo_checkpoint["path"]:
+            return False
+        if len(self.memo) == 1 and re.search(
+                r"\b(?:save|saved|deliver|write)\s+(?:as|to|at)\s+", self.session.instruction, re.I):
+            return actual == Path(self.session.workdir) / self.memo[0]
+        return True
+
+    async def live_memo(self):
+        """Read only the single changed, intended, valid Word output."""
+        if not self.word_required or self.initial_docs is None:
+            return None
+        current = await self.docx_snapshot()
+        if current is None:
+            return None
+        changed = [p for p, stat in current.items() if self.initial_docs.get(p) != stat]
+        if len(changed) != 1 or not self.intended_memo_path(changed[0]):
+            return None
+        path = changed[0]
+        data = await self.session.read_file(str(Path(self.session.workdir) / path))
+        if not isinstance(data, bytes) or len(data) > 8000000:
+            return None
+        document_amounts(data)
+        return dict(path=path, data=data)
+
+    async def can_restore_checkpoint(self, checkpoint):
+        """Do not overwrite a different output or create a second changed memo."""
+        if not self.intended_memo_path(checkpoint["path"]):
+            return False
+        current = await self.docx_snapshot()
+        if current is None or self.initial_docs is None:
+            return False
+        changed = [p for p, stat in current.items() if self.initial_docs.get(p) != stat]
+        target = str(Path(self.session.workdir) / checkpoint["path"])
+        return (not changed and target not in current and checkpoint["path"] not in current
+                or len(changed) == 1 and Path(self.session.workdir) / changed[0] == Path(target))
+
     async def checkpoint_memo(self):
         """Keep a bounded copy of a real, changed Word output before retries."""
-        if self.recovering or not self.word_required or self.initial_docs is None:
+        if self.recovering or self.terminal_result is not None:
             return
         try:
-            current = await self.docx_snapshot()
-            if current is None:
+            live = await self.live_memo()
+            if not live:
                 return
-            changed = [p for p, stat in current.items() if self.initial_docs.get(p) != stat]
-            if len(changed) != 1:
-                return
-            path = changed[0]
-            if len(self.memo) == 1 and re.search(
-                    r"\b(?:save|saved|deliver|write)\s+(?:as|to|at)\s+", self.session.instruction, re.I):
-                if Path(self.session.workdir) / path != Path(self.session.workdir) / self.memo[0]:
-                    return
-            data = await self.session.read_file(str(Path(self.session.workdir) / path))
-            if not isinstance(data, bytes) or len(data) > 8000000:
-                return
-            document_amounts(data)  # Reject corrupt or unsupported documents.
             verified = bool(self.accepted and await self.verify_memo())
             if self.memo_checkpoint and self.memo_checkpoint["verified"] and not verified:
                 return
-            self.memo_checkpoint = dict(path=path, data=data, verified=verified,
+            self.memo_checkpoint = dict(**live, verified=verified,
                                         payload=deepcopy(self.last_payload) if verified else None)
         except Exception as exc:
             await self.session.log("schedule memo checkpoint unavailable " + type(exc).__name__)
@@ -648,6 +676,9 @@ class Gate:
                                         f"Found {len(changed)} changed documents.")
                 return False
             path = changed[0]
+            if not self.intended_memo_path(path):
+                self.memo_diagnostic = "Save the memo at the intended output path."
+                return False
             # A single, explicitly directed output also has to be the file that changed.
             instruction = self.session.instruction
             if (len(self.memo) == 1 and instruction.lower().count(".docx") == 1
@@ -692,9 +723,18 @@ class Gate:
                 if not restored.get("ok"):
                     continue
                 if not await self.verify_memo() and checkpoint and checkpoint["verified"]:
-                    # Restore only the document paired with this calculation.
-                    if checkpoint.get("payload") == candidate:
-                        await self.write_checkpoint(checkpoint["path"], checkpoint["data"])
+                    # Restore only the document paired with this revalidated
+                    # proposal, and only if its amounts still match.
+                    amounts = document_amounts(checkpoint["data"])
+                    fields = ["subtotal", "bond"] if self.bond else ["subtotal"]
+                    matches = all(field in self.accepted and amounts[field] == {Decimal(self.accepted[field])}
+                                  for field in fields)
+                    if (checkpoint.get("payload") == candidate and matches
+                            and await self.can_restore_checkpoint(checkpoint)):
+                        try:
+                            await self.write_checkpoint(checkpoint["path"], checkpoint["data"])
+                        except Exception as exc:
+                            await self.session.log("schedule memo restore failed " + type(exc).__name__)
                 if await self.verify_memo():
                     self.checked = True
                     await self.session.log("schedule restored submission reconciled")
@@ -714,19 +754,29 @@ class Gate:
             self.exhausted = True
             # Deliver an existing draft with a clear status. Never manufacture
             # a memo or a calculation when no document was produced.
-            if checkpoint:
-                try:
-                    marked = self.unverified_document(checkpoint["data"])
-                    if await self.write_checkpoint(checkpoint["path"], marked):
+            # Prefer the latest live draft. A checkpoint may predate edits
+            # made after the last tool call, so never replace a live document
+            # with an unverified snapshot.
+            try:
+                live = await self.live_memo()
+                draft = live
+                if draft is None and checkpoint and await self.can_restore_checkpoint(checkpoint):
+                    current = await self.docx_snapshot()
+                    target = str(Path(self.session.workdir) / checkpoint["path"])
+                    if current is not None and target not in current and checkpoint["path"] not in current:
+                        draft = checkpoint  # The saved output was removed.
+                if draft:
+                    marked = self.unverified_document(draft["data"])
+                    if await self.write_checkpoint(draft["path"], marked):
                         await self.session.log("schedule unverified draft delivered")
                         self.session.final_message = ("UNVERIFIED DRAFT. Reconciliation did not pass. "
-                                                      f"Draft saved at {checkpoint['path']}.")
+                                                      f"Draft saved at {draft['path']}.")
                         self.exhausted = False
                         self.recovering = False
                         self.terminal_result = self.session.final_message
                         return self.terminal_result
-                except Exception as exc:
-                    await self.session.log("schedule draft marking failed " + type(exc).__name__)
+            except Exception as exc:
+                await self.session.log("schedule draft marking failed " + type(exc).__name__)
             if answer and not self.word_required:
                 self.session.final_message = "UNVERIFIED DRAFT. Reconciliation did not pass.\n" + answer
                 self.exhausted = False

@@ -242,7 +242,6 @@ class TestReconciliationRetries(unittest.IsolatedAsyncioTestCase):
             exhausted = json.loads(await self.gate.submit(bad))
             self.assertTrue(exhausted["exhausted"])
             self.assertFalse(await self.gate.before_final())
-            self.assertIn("INCOMPLETE", await self.gate.finish(""))
             from source_gate import ReconciliationStopped
             for _ in range(2):
                 self.assertTrue(json.loads(await self.gate.submit(bad))["exhausted"])
@@ -424,9 +423,39 @@ class TestMemoRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(checkpoint["verified"])
         self.assertFalse(self.gate.exhausted)
         data = self.output.read_bytes()
+        with zipfile.ZipFile(io.BytesIO(data)) as doc:
+            xml = doc.read("word/document.xml")
+            self.assertIn(b"$9", xml)
+            self.assertNotIn(b"$10", xml)
+        self.assertEqual(await self.gate.finish("again"), first)
+        self.assertFalse(json.loads(await self.gate.submit(self.proposal("10")))["ok"])
         self.assertEqual(await self.gate.finish("again"), first)
         self.assertEqual(self.output.read_bytes(), data)
         self.assertIsNone(self.gate.accepted)
+
+    async def test_restored_calculation_requires_exact_labelled_amount(self):
+        self.write_memo("Subtotal: $9")
+        await self.gate.submit(self.proposal("10"))
+        for _ in range(8):
+            await self.gate.submit(self.proposal("9"))
+        answer = await self.gate.finish("done")
+        self.assertIn("UNVERIFIED DRAFT", answer)
+        self.assertIsNone(self.gate.accepted)
+
+    async def test_checkpoint_does_not_follow_a_different_file(self):
+        self.write_memo("Subtotal: $9")
+        await self.gate.submit(self.proposal("9"))
+        checkpoint = self.gate.memo_checkpoint
+        self.output.rename(self.root / "Other.docx")
+        await self.gate.checkpoint_memo()
+        self.assertEqual(self.gate.memo_checkpoint, checkpoint)
+        for _ in range(7):
+            await self.gate.submit(self.proposal("9"))
+        answer = await self.gate.finish("done")
+        self.assertIn("INCOMPLETE", answer)
+        self.assertFalse(self.output.exists())
+        with zipfile.ZipFile(self.root / "Other.docx") as doc:
+            self.assertNotIn(b"UNVERIFIED DRAFT", doc.read("word/document.xml"))
 
     async def test_failed_revalidation_never_certifies_old_memo(self):
         self.write_memo("Reconciled subtotal: $10")
