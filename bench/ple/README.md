@@ -108,3 +108,19 @@ measurements, applicability of rates, omissions from the plans and bond inputs
 remain model decisions. After three reminders or at the deadline the harness
 reports an incomplete run if reconciliation has not passed. PLE may still
 grade any files saved in the task workspace. Report audit status separately.
+
+### Recovery after repeated reconciliation failures
+
+The source-first gate checkpoints a changed, readable requested DOCX before
+retries. A verified checkpoint retains its matching proposal. Use
+`update_rows` with complete rows keyed by ID to correct specific rows in
+the last proposal, and supply fresh claims. Use `restore_last_valid` alone
+to revalidate the last accepted calculation.
+
+After eight identical failed proposals the gate requests a final correction
+or an explicitly unverified draft. After ten it stops repeated calls and
+runs the same recovery path. Recovery revalidates the saved calculation and
+checks the memo before reporting reconciliation. If that fails, an existing
+readable memo can be delivered with a visible UNVERIFIED DRAFT notice.
+No memo or source values are synthesized. When no draft exists the run
+remains incomplete. Report draft status separately from successful checks.

@@ -33,9 +33,8 @@ def generate(src, dst, binary):
         ("  return await Agent(session).run()", """  agent = Agent(session)
   try:
     answer = await agent.run()
-  except ReconciliationStopped as exc:
-    session.final_message = "INCOMPLETE. " + str(exc)
-    return session.final_message
+  except ReconciliationStopped:
+    return await agent.source_gate.finish("") if agent.source_gate else "INCOMPLETE. Reconciliation stopped."
   return await agent.source_gate.finish(answer) if agent.source_gate else answer"""),
         ('f"evidence arm=f','f"evidence arm=source'),
     ]:
