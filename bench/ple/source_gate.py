@@ -2,6 +2,8 @@
 from pathlib import Path
 import json
 import hashlib
+import base64
+import uuid
 from copy import deepcopy
 import re
 import shlex
@@ -22,7 +24,10 @@ def schema():
                          "measurements":{"type":"array","items":text}}}
     return {"type":"function","function":{
         "name":"schedule_reconcile",
-        "description":("Required before submission. To revalidate the last valid proposal, send restore_last_valid=true alone. Send every inventory id once with source and reason. "
+        "description":("Required before submission. To revalidate the last valid proposal, send restore_last_valid=true alone. "
+                       "To correct specific rows, send update_rows with complete replacement rows keyed by id, "
+                       "and any corrected claims. This uses the last submitted rows; new ids are appended. "
+                       "Send every inventory id once with source and reason. "
                        "keep/flag carry booked amount, exclude removes it. For replace/add give published "
                        "rate_id and quantity OR measurements and allowance for excess per component. Use quantity_basis to reference independently extracted quantity evidence when changing quantities or adding work. "
                        "Plain decimal strings. Omit subtotal to preview. Confirm by resending full rows "
@@ -30,6 +35,7 @@ def schema():
                        "bond_base + subtotal) * bond_factor rounded up to bond_increment."),
         "parameters":{"type":"object","additionalProperties":False,"required":[],
                       "properties":{"restore_last_valid":{"type":"boolean"},"rows":{"type":"array","items":row},
+                                    "update_rows":{"type":"array","items":row},
                                     **{k:text for k in ("subtotal","bond","bond_base","bond_increment","bond_factor")}}}}}
 
 
@@ -141,7 +147,7 @@ def quantity_round_up_requested(instruction):
 
 
 class ReconciliationStopped(BaseException):
-    """Stop the agent loop after sustained identical failed tool calls."""
+    """Stop repeated tool calls and enter final recovery."""
 
 
 def document_amounts(data):
@@ -251,6 +257,11 @@ class Gate:
         self.failed_proposal = None
         self.circuit_response = None
         self.memo_diagnostic = ""
+        self.last_attempt = None
+        self.memo_checkpoint = None
+        self.exhausted = False
+        self.recovering = False
+        self.terminal_result = None
         self.reminders = 0
         self.reason = "A complete schedule_reconcile call is required."
         self.bond = bool(re.search(r"\bbond\b", session.instruction, re.I))
@@ -360,35 +371,111 @@ class Gate:
                 repairs.append("Supply all bond fields and use the rounded calculated bond.")
             result["retry_guidance"] = ("Repeated validation errors. " + " ".join(
                 repairs or ["Correct the listed row fields using the source inventory."])
-                + " Resubmit the complete corrected rows.")
+                + " Use update_rows for specific corrections. Preserve a draft memo before retrying.")
         if self.failure_count >= 4:
             # Keep the error details available, but do not repeatedly return large frames.
             result["tdp"] = []
             result["retry_limit"] = ("Repeated failure circuit open. Change the proposal to resolve "
                                      "the listed errors. A valid proposal will close the circuit. "
-                                     "Eight identical failed attempts stop the run.")
+                                     "Use update_rows for targeted corrections or restore_last_valid. "
+                                     "After eight identical failures, deliver the best available draft "
+                                     "with its unverified status if correction is impossible.")
         return result
 
+    def expand_updates(self, payload):
+        """Apply complete row replacements to the last proposal without changing other rows."""
+        if not isinstance(payload, dict) or "update_rows" not in payload:
+            return payload
+        if (set(payload) - {"update_rows", "subtotal", "bond", "bond_base", "bond_factor", "bond_increment"}
+                or not self.last_attempt or not isinstance(payload["update_rows"], list)):
+            raise ValueError("update_rows requires a previous proposal and optional claims")
+        result = deepcopy(self.last_attempt)
+        rows = result.get("rows")
+        if not isinstance(rows, list) or any(not isinstance(r, dict) or not isinstance(r.get("id"), str)
+                                             for r in rows):
+            raise ValueError("previous rows are not suitable for targeted updates")
+        ids = [r["id"] for r in rows]
+        if len(ids) != len(set(ids)):
+            raise ValueError("previous rows contain duplicate ids; send full rows")
+        seen = set()
+        for row in payload["update_rows"]:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str) or row["id"] in seen:
+                raise ValueError("update_rows requires unique row ids")
+            seen.add(row["id"])
+            if row["id"] in ids:
+                rows[ids.index(row["id"])] = deepcopy(row)
+            else:
+                ids.append(row["id"])
+                rows.append(deepcopy(row))
+        # Old claims are retained only when explicitly supplied. A changed row
+        # must receive a fresh subtotal and, where applicable, bond calculation.
+        for key in ("subtotal", "bond"):
+            result.pop(key, None)
+        result.update({k: v for k, v in payload.items() if k != "update_rows"})
+        return result
+
+    async def repeat_response(self, proposal):
+        """Apply the same circuit to valid and malformed requests."""
+        if self.recovering:
+            return None  # A saved proposal must be freshly checked even after a cutoff.
+        self.identical_failures = self.identical_failures + 1 if proposal == self.failed_proposal else 0
+        if proposal != self.failed_proposal:
+            self.exhausted = False
+        if self.identical_failures >= 10:
+            self.exhausted = True
+            raise ReconciliationStopped("Repeated identical failed reconciliation.")
+        if self.identical_failures >= 7:
+            self.exhausted = True
+            await self.session.log("schedule exhausted eight identical failed proposals")
+            result = deepcopy(self.circuit_response or {})
+            result.update(ok=False, exhausted=True, retry_guidance=(
+                "Repeated identical failure. Use update_rows or restore_last_valid if possible. "
+                "If no memo exists, write the best source-supported draft now, clearly marked "
+                "UNVERIFIED DRAFT, then finalize. Further identical calls will stop the run."))
+            return json.dumps(result, separators=(",", ":"))
+        if self.failure_count >= 4 and proposal == self.failed_proposal and self.circuit_response:
+            await self.session.log("schedule repeated proposal circuit open")
+            return json.dumps(self.circuit_response, separators=(",", ":"))
+        return None
+
+    async def reject_request(self, payload, message):
+        proposal = "invalid:" + hashlib.sha256(
+            json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+        repeated = await self.repeat_response(proposal)
+        if repeated is not None:
+            return repeated
+        result = self.record_failure(dict(ok=False, errors=[message], subtotal=None, tdp=[]), None)
+        self.failed_proposal = proposal
+        self.circuit_response = deepcopy(result) if self.failure_count >= 4 else None
+        return json.dumps(result, separators=(",", ":"))
+
     async def submit(self, payload):
-        # Every attempt invalidates the active certificate. The last valid proposal
-        # remains available for comparison and can be explicitly resubmitted.
+        if self.terminal_result is not None and not self.recovering:
+            return json.dumps(dict(ok=False, errors=["A terminal outcome has already been delivered."], tdp=[]))
+        # Preserve the actual model-written document before any retry can edit it.
+        if not self.recovering:
+            await self.checkpoint_memo()
+        # Every attempt invalidates the active certificate. The previous valid
+        # proposal can be explicitly revalidated.
         self.accepted = None
         self.checked = False
         self.reason = "Correct the last schedule_reconcile errors and resubmit all rows."
         if isinstance(payload, dict) and payload.get("restore_last_valid") is True:
             if set(payload) != {"restore_last_valid"} or self.last_payload is None:
-                return json.dumps(dict(ok=False, errors=["No restorable proposal, or extra restore fields."], tdp=[]))
+                return await self.reject_request(payload, "No restorable proposal, or extra restore fields.")
             payload = deepcopy(self.last_payload)
+        try:
+            payload = self.expand_updates(payload)
+        except ValueError as exc:
+            return await self.reject_request(payload, str(exc))
+        if isinstance(payload, dict) and isinstance(payload.get("rows"), list):
+            self.last_attempt = deepcopy(payload)
         raw_rows = payload.get("rows") if isinstance(payload, dict) else None
         try:
             proposal = hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
-            self.identical_failures = self.identical_failures + 1 if proposal == self.failed_proposal else 0
-            if self.identical_failures >= 7:
-                await self.session.log("schedule stopped after eight identical failed proposals")
-                raise ReconciliationStopped("Repeated identical failed reconciliation. Correct the source proposal and rerun.")
-            if self.failure_count >= 4 and proposal == self.failed_proposal and self.circuit_response:
-                await self.session.log("schedule repeated proposal circuit open")
-                return json.dumps(self.circuit_response, separators=(",", ":"))
+            repeated = await self.repeat_response(proposal)
+            if repeated is not None:
+                return repeated
             if not self.packet or not isinstance(raw_rows, list):
                 raise ValueError("missing inventory or rows")
             if len(raw_rows) > 200:
@@ -434,6 +521,7 @@ class Gate:
                 self.last_rows = deepcopy(raw_rows)
                 self.last_payload = deepcopy(payload)
                 self.identical_failures = 0
+                self.exhausted = False
                 self.failure_signature = None
                 self.failure_count = 0
                 self.failed_proposal = None
@@ -455,7 +543,104 @@ class Gate:
             self.circuit_response = deepcopy(result) if self.failure_count >= 4 else None
             return json.dumps(result, separators=(",",":"))
 
+    def intended_memo_path(self, path):
+        """Keep retries on the requested output and the original checkpoint path."""
+        actual = Path(self.session.workdir) / path
+        if self.memo_checkpoint and actual != Path(self.session.workdir) / self.memo_checkpoint["path"]:
+            return False
+        if len(self.memo) == 1 and re.search(
+                r"\b(?:save|saved|deliver|write)\s+(?:as|to|at)\s+", self.session.instruction, re.I):
+            return actual == Path(self.session.workdir) / self.memo[0]
+        return True
+
+    async def live_memo(self):
+        """Read only the single changed, intended, valid Word output."""
+        if not self.word_required or self.initial_docs is None:
+            return None
+        current = await self.docx_snapshot()
+        if current is None:
+            return None
+        changed = [p for p, stat in current.items() if self.initial_docs.get(p) != stat]
+        if len(changed) != 1 or not self.intended_memo_path(changed[0]):
+            return None
+        path = changed[0]
+        data = await self.session.read_file(str(Path(self.session.workdir) / path))
+        if not isinstance(data, bytes) or len(data) > 8000000:
+            return None
+        document_amounts(data)
+        return dict(path=path, data=data)
+
+    async def can_restore_checkpoint(self, checkpoint):
+        """Do not overwrite a different output or create a second changed memo."""
+        if not self.intended_memo_path(checkpoint["path"]):
+            return False
+        current = await self.docx_snapshot()
+        if current is None or self.initial_docs is None:
+            return False
+        changed = [p for p, stat in current.items() if self.initial_docs.get(p) != stat]
+        target = str(Path(self.session.workdir) / checkpoint["path"])
+        return (not changed and target not in current and checkpoint["path"] not in current
+                or len(changed) == 1 and Path(self.session.workdir) / changed[0] == Path(target))
+
+    async def checkpoint_memo(self):
+        """Keep a bounded copy of a real, changed Word output before retries."""
+        if self.recovering or self.terminal_result is not None:
+            return
+        try:
+            live = await self.live_memo()
+            if not live:
+                return
+            verified = bool(self.accepted and await self.verify_memo())
+            if self.memo_checkpoint and self.memo_checkpoint["verified"] and not verified:
+                return
+            self.memo_checkpoint = dict(**live, verified=verified,
+                                        payload=deepcopy(self.last_payload) if verified else None)
+        except Exception as exc:
+            await self.session.log("schedule memo checkpoint unavailable " + type(exc).__name__)
+
+    async def write_checkpoint(self, path, data):
+        """Write a saved document back through the task session in bounded chunks."""
+        target = str(Path(self.session.workdir) / path)
+        temp = target + "." + uuid.uuid4().hex + ".tmp"
+        try:
+            for offset in range(0, len(data), 24000):
+                chunk = base64.b64encode(data[offset:offset + 24000]).decode("ascii")
+                mode = "xb" if offset == 0 else "ab"
+                code = ("import base64; "
+                        f"f=open({temp!r},{mode!r}); f.write(base64.b64decode({chunk!r})); f.close()")
+                response = await self.session.exec("python3 -I -c " + shlex.quote(code), 30)
+                if not isinstance(response, dict) or response.get("exit_code") != 0 or response.get("timed_out"):
+                    return False
+            code = f"import os; os.replace({temp!r},{target!r})"
+            response = await self.session.exec("python3 -I -c " + shlex.quote(code), 30)
+            return isinstance(response, dict) and response.get("exit_code") == 0 and not response.get("timed_out")
+        finally:
+            try:
+                code = f"import os; os.path.exists({temp!r}) and os.unlink({temp!r})"
+                await self.session.exec("python3 -I -c " + shlex.quote(code), 30)
+            except Exception:
+                pass
+
+    @staticmethod
+    def unverified_document(data):
+        """Add a visible status to the existing document without changing its figures."""
+        with zipfile.ZipFile(io.BytesIO(data)) as src:
+            xml = src.read("word/document.xml")
+            marker = (b'<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                      b'<w:r><w:t>UNVERIFIED DRAFT - reconciliation did not pass.</w:t></w:r></w:p>')
+            body = re.search(rb'<(?:[A-Za-z_][\w.-]*:)?body(?:\s[^>]*|)>', xml)
+            if not body:
+                raise ValueError("missing document body")
+            xml = xml[:body.end()] + marker + xml[body.end():]
+            out = io.BytesIO()
+            with zipfile.ZipFile(out, "w") as dst:
+                for entry in src.infolist():
+                    dst.writestr(entry, xml if entry.filename == "word/document.xml" else src.read(entry))
+            return out.getvalue()
+
     async def before_final(self):
+        if self.terminal_result is not None:
+            return ""
         if self.accepted:
             self.checked = await self.verify_memo()
             if self.checked:
@@ -464,6 +649,11 @@ class Gate:
                            "Add separate paragraphs labelled Reconciled subtotal: $<amount> and, "
                            "when required, Reconciled bond: $<amount>."))
 
+        if self.exhausted:
+            await self.checkpoint_memo()
+            await self.session.log("schedule draft delivery after repeated failure")
+            return ""
+        await self.checkpoint_memo()
         self.reminders += 1
         left = self.session.time_left()
         if self.packet and self.reminders <= 3 and (left is None or left > 180):
@@ -486,6 +676,9 @@ class Gate:
                                         f"Found {len(changed)} changed documents.")
                 return False
             path = changed[0]
+            if not self.intended_memo_path(path):
+                self.memo_diagnostic = "Save the memo at the intended output path."
+                return False
             # A single, explicitly directed output also has to be the file that changed.
             instruction = self.session.instruction
             if (len(self.memo) == 1 and instruction.lower().count(".docx") == 1
@@ -509,9 +702,93 @@ class Gate:
             return False
 
     async def finish(self, answer):
+        if self.terminal_result is not None:
+            return self.terminal_result
         if self.accepted and self.checked and await self.verify_memo():
             await self.session.log("schedule submission reconciled")
             return answer
+        if self.exhausted:
+            # A previously accepted calculation is usable only after a fresh
+            # validation and a matching document check.
+            await self.checkpoint_memo()
+            checkpoint = deepcopy(self.memo_checkpoint)
+            self.recovering = True
+            candidates = []
+            if checkpoint and checkpoint["verified"] and checkpoint.get("payload"):
+                candidates.append(checkpoint["payload"])
+            if self.last_payload is not None and self.last_payload not in candidates:
+                candidates.append(self.last_payload)
+            for candidate in candidates:
+                restored = json.loads(await self.submit(deepcopy(candidate)))
+                if not restored.get("ok"):
+                    continue
+                if not await self.verify_memo() and checkpoint and checkpoint["verified"]:
+                    # Restore only the document paired with this revalidated
+                    # proposal, and only if its amounts still match.
+                    amounts = document_amounts(checkpoint["data"])
+                    fields = ["subtotal", "bond"] if self.bond else ["subtotal"]
+                    matches = all(field in self.accepted and amounts[field] == {Decimal(self.accepted[field])}
+                                  for field in fields)
+                    if (checkpoint.get("payload") == candidate and matches
+                            and await self.can_restore_checkpoint(checkpoint)):
+                        try:
+                            await self.write_checkpoint(checkpoint["path"], checkpoint["data"])
+                        except Exception as exc:
+                            await self.session.log("schedule memo restore failed " + type(exc).__name__)
+                if await self.verify_memo():
+                    self.checked = True
+                    await self.session.log("schedule restored submission reconciled")
+                    self.session.final_message = ("Reconciled calculation restored. "
+                                                  f"Subtotal: ${self.accepted['subtotal']}.")
+                    if self.accepted.get("bond"):
+                        self.session.final_message += f" Bond: ${self.accepted['bond']}."
+                    if self.word_required:
+                        self.session.final_message += " The requested memo passed the amount check."
+                    self.exhausted = False
+                    self.recovering = False
+                    self.terminal_result = self.session.final_message
+                    return self.terminal_result
+            # Arithmetic alone cannot authorize a document that failed its check.
+            self.accepted = None
+            self.checked = False
+            self.exhausted = True
+            # Deliver an existing draft with a clear status. Never manufacture
+            # a memo or a calculation when no document was produced.
+            # Prefer the latest live draft. A checkpoint may predate edits
+            # made after the last tool call, so never replace a live document
+            # with an unverified snapshot.
+            try:
+                live = await self.live_memo()
+                draft = live
+                if draft is None and checkpoint and await self.can_restore_checkpoint(checkpoint):
+                    current = await self.docx_snapshot()
+                    target = str(Path(self.session.workdir) / checkpoint["path"])
+                    if current is not None and target not in current and checkpoint["path"] not in current:
+                        draft = checkpoint  # The saved output was removed.
+                if draft:
+                    marked = self.unverified_document(draft["data"])
+                    if await self.write_checkpoint(draft["path"], marked):
+                        await self.session.log("schedule unverified draft delivered")
+                        self.session.final_message = ("UNVERIFIED DRAFT. Reconciliation did not pass. "
+                                                      f"Draft saved at {draft['path']}.")
+                        self.exhausted = False
+                        self.recovering = False
+                        self.terminal_result = self.session.final_message
+                        return self.terminal_result
+            except Exception as exc:
+                await self.session.log("schedule draft marking failed " + type(exc).__name__)
+            if answer and not self.word_required:
+                self.session.final_message = "UNVERIFIED DRAFT. Reconciliation did not pass.\n" + answer
+                self.exhausted = False
+                self.recovering = False
+                self.terminal_result = self.session.final_message
+                return self.terminal_result
+            self.recovering = False
+            self.exhausted = False
+            await self.session.log("schedule submission blocked")
+            self.session.final_message = "INCOMPLETE. No reconciled estimate. " + self.reason
+            self.terminal_result = self.session.final_message
+            return self.terminal_result
         await self.session.log("schedule submission blocked")
         self.session.final_message = "INCOMPLETE. No reconciled estimate. " + self.reason
         return self.session.final_message

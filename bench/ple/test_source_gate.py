@@ -239,13 +239,64 @@ class TestReconciliationRetries(unittest.IsolatedAsyncioTestCase):
             self.assertIn("retry_limit", result)
             self.assertEqual(result["tdp"], [])
             self.assertIn("subtotal", result["retry_guidance"])
+            exhausted = json.loads(await self.gate.submit(bad))
+            self.assertTrue(exhausted["exhausted"])
+            self.assertFalse(await self.gate.before_final())
             from source_gate import ReconciliationStopped
+            for _ in range(2):
+                self.assertTrue(json.loads(await self.gate.submit(bad))["exhausted"])
             with self.assertRaises(ReconciliationStopped):
                 await self.gate.submit(bad)
             good = json.loads(await self.gate.submit(dict(bad, subtotal="10")))
             self.assertTrue(good["ok"])
             self.assertIsNotNone(self.gate.accepted)
             self.assertEqual(self.gate.failure_count, 0)
+
+    async def test_targeted_update_preserves_other_rows_and_rechecks_claims(self):
+        self.gate.packet["inventory"].append(dict(id="B", description="Other", quantity="1",
+                                                   unit="EA", price="5", amount="5", source="ledger"))
+        rows = [dict(id=i, action="keep", reason="unchanged", source="ledger") for i in ("A", "B")]
+        preview = json.loads(await self.gate.submit(dict(rows=rows, subtotal="14")))
+        self.assertEqual(preview["subtotal"], "15")
+        corrected = json.loads(await self.gate.submit(dict(update_rows=[dict(rows[1], action="exclude")],
+                                                              subtotal="10")))
+        self.assertTrue(corrected["ok"])
+        self.assertEqual(self.gate.last_rows[0], rows[0])
+        missing_claim = json.loads(await self.gate.submit(dict(update_rows=[rows[1]])))
+        self.assertFalse(missing_claim["ok"])
+        self.assertEqual(missing_claim["subtotal"], "15")
+        self.assertIsNone(self.gate.accepted)
+
+    async def test_invalid_updates_do_not_certify(self):
+        result = json.loads(await self.gate.submit(dict(update_rows=[])))
+        self.assertFalse(result["ok"])
+        row = dict(id="A", action="keep", reason="same", source="ledger")
+        await self.gate.submit(dict(rows=[row], subtotal="10"))
+        result = json.loads(await self.gate.submit(dict(update_rows=[row, row], subtotal="10")))
+        self.assertFalse(result["ok"])
+        self.assertIsNone(self.gate.accepted)
+
+    async def test_malformed_requests_cannot_bypass_cutoff(self):
+        from source_gate import ReconciliationStopped
+        for payload in (dict(update_rows=[]), dict(restore_last_valid=True),
+                        dict(restore_last_valid=True, rows=[])):
+            gate = Gate(self.session)
+            gate.packet = self.gate.packet
+            for _ in range(10):
+                result = json.loads(await gate.submit(payload))
+            self.assertTrue(result["exhausted"])
+            with self.assertRaises(ReconciliationStopped):
+                await gate.submit(payload)
+            good = dict(rows=[dict(id="A", action="keep", reason="same", source="ledger")], subtotal="10")
+            self.assertTrue(json.loads(await gate.submit(good))["ok"])
+
+    async def test_nonword_restore_returns_revalidated_result(self):
+        good = dict(rows=[dict(id="A", action="keep", reason="same", source="ledger")], subtotal="10")
+        await self.gate.submit(good)
+        for _ in range(8):
+            await self.gate.submit(dict(good, subtotal="9"))
+        self.assertIn("Subtotal: $10", await self.gate.finish("old draft"))
+        self.assertTrue(self.gate.checked)
 
     async def test_failed_update_keeps_comparison_without_certifying(self):
         good = dict(rows=[dict(id="A", action="keep", reason="unchanged", source="ledger")], subtotal="10")
@@ -279,6 +330,143 @@ class TestReconciliationRetries(unittest.IsolatedAsyncioTestCase):
         message = await gate.before_final()
         self.assertIn("$10", message)
         self.assertIn("9", message)
+
+
+class TestMemoRecovery(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.output = self.root / "Final.docx"
+        async def execute(command, timeout):
+            proc = subprocess.run(command, shell=True, cwd=self.root, capture_output=True, text=True)
+            return dict(exit_code=proc.returncode, output=proc.stdout)
+        async def read(path):
+            return Path(path).read_bytes()
+        self.session = Mock(instruction="Save as Final.docx", workdir=str(self.root),
+                            log=AsyncMock(), exec=AsyncMock(side_effect=execute),
+                            read_file=AsyncMock(side_effect=read), time_left=Mock(return_value=420))
+        self.gate = Gate(self.session)
+        self.gate.initial_docs = {}
+        self.gate.packet = dict(inventory=[dict(id="A", description="Work", quantity="1",
+                                               unit="EA", price="10", amount="10", source="ledger")],
+                                rates=[])
+        encoder = patch("tdp_schedule._encode_frames", return_value=[{"rows": []}])
+        encoder.start()
+        self.addCleanup(encoder.stop)
+
+    def write_memo(self, text):
+        ns = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+        with zipfile.ZipFile(self.output, "w") as doc:
+            doc.writestr("word/document.xml", f'<w:document xmlns:w="{ns}"><w:body>'
+                         f'<w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>')
+
+    def proposal(self, subtotal):
+        return dict(rows=[dict(id="A", action="keep", reason="same", source="ledger")], subtotal=subtotal)
+
+    async def test_exhausted_restores_verified_memo_and_revalidates(self):
+        self.session.instruction = "Save as Final.docx"
+        self.write_memo("Reconciled subtotal: $10")
+        self.assertTrue(json.loads(await self.gate.submit(self.proposal("10")))["ok"])
+        self.assertFalse(await self.gate.before_final())
+        await self.gate.submit(self.proposal("9"))
+        self.assertTrue(self.gate.memo_checkpoint["verified"])
+        self.write_memo("Reconciled subtotal: $9")
+        for _ in range(7):
+            result = json.loads(await self.gate.submit(self.proposal("9")))
+        self.assertTrue(result["exhausted"])
+        self.assertIn("Reconciled calculation restored", await self.gate.finish("done"))
+        self.assertTrue(self.gate.checked)
+        self.assertIn("10", str(document_amounts(self.output.read_bytes())["subtotal"]))
+
+    async def test_unverified_draft_is_marked_without_changing_figures(self):
+        self.write_memo("Subtotal: $9")
+        for _ in range(8):
+            result = json.loads(await self.gate.submit(self.proposal("9")))
+        self.assertTrue(result["exhausted"])
+        self.assertFalse(await self.gate.before_final())
+        answer = await self.gate.finish("done")
+        self.assertIn("UNVERIFIED DRAFT", answer)
+        with zipfile.ZipFile(self.output) as doc:
+            xml = doc.read("word/document.xml")
+        self.assertIn(b"UNVERIFIED DRAFT", xml)
+        self.assertIn(b"$9", xml)
+        self.assertIsNone(self.gate.accepted)
+
+    async def test_terminal_recovery_is_idempotent(self):
+        self.write_memo("Reconciled subtotal: $10")
+        await self.gate.submit(self.proposal("10"))
+        await self.gate.before_final()
+        for _ in range(8):
+            await self.gate.submit(self.proposal("9"))
+        first = await self.gate.finish("done")
+        self.assertIn("Reconciled calculation restored", first)
+        self.assertFalse(self.gate.exhausted)
+        checkpoint = self.gate.memo_checkpoint
+        with patch("source_gate.calculate", side_effect=AssertionError("unexpected revalidation")):
+            self.assertFalse(await self.gate.before_final())
+            self.assertEqual(await self.gate.finish("different"), first)
+        self.assertEqual(self.gate.memo_checkpoint, checkpoint)
+
+    async def test_failed_restore_preserves_verified_checkpoint_and_draft_is_idempotent(self):
+        self.write_memo("Reconciled subtotal: $10")
+        await self.gate.submit(self.proposal("10"))
+        await self.gate.before_final()
+        for _ in range(8):
+            await self.gate.submit(self.proposal("9"))
+        checkpoint = self.gate.memo_checkpoint
+        self.write_memo("Reconciled subtotal: $9")
+        with patch("source_gate.calculate", return_value=dict(ok=False, errors=["invalid"], subtotal=None, tdp=[])):
+            first = await self.gate.finish("done")
+        self.assertIn("UNVERIFIED DRAFT", first)
+        self.assertEqual(self.gate.memo_checkpoint, checkpoint)
+        self.assertTrue(checkpoint["verified"])
+        self.assertFalse(self.gate.exhausted)
+        data = self.output.read_bytes()
+        with zipfile.ZipFile(io.BytesIO(data)) as doc:
+            xml = doc.read("word/document.xml")
+            self.assertIn(b"$9", xml)
+            self.assertNotIn(b"$10", xml)
+        self.assertEqual(await self.gate.finish("again"), first)
+        self.assertFalse(json.loads(await self.gate.submit(self.proposal("10")))["ok"])
+        self.assertEqual(await self.gate.finish("again"), first)
+        self.assertEqual(self.output.read_bytes(), data)
+        self.assertIsNone(self.gate.accepted)
+
+    async def test_restored_calculation_requires_exact_labelled_amount(self):
+        self.write_memo("Subtotal: $9")
+        await self.gate.submit(self.proposal("10"))
+        for _ in range(8):
+            await self.gate.submit(self.proposal("9"))
+        answer = await self.gate.finish("done")
+        self.assertIn("UNVERIFIED DRAFT", answer)
+        self.assertIsNone(self.gate.accepted)
+
+    async def test_checkpoint_does_not_follow_a_different_file(self):
+        self.write_memo("Subtotal: $9")
+        await self.gate.submit(self.proposal("9"))
+        checkpoint = self.gate.memo_checkpoint
+        self.output.rename(self.root / "Other.docx")
+        await self.gate.checkpoint_memo()
+        self.assertEqual(self.gate.memo_checkpoint, checkpoint)
+        for _ in range(7):
+            await self.gate.submit(self.proposal("9"))
+        answer = await self.gate.finish("done")
+        self.assertIn("INCOMPLETE", answer)
+        self.assertFalse(self.output.exists())
+        with zipfile.ZipFile(self.root / "Other.docx") as doc:
+            self.assertNotIn(b"UNVERIFIED DRAFT", doc.read("word/document.xml"))
+
+    async def test_failed_revalidation_never_certifies_old_memo(self):
+        self.write_memo("Reconciled subtotal: $10")
+        await self.gate.submit(self.proposal("10"))
+        await self.gate.before_final()
+        for _ in range(8):
+            await self.gate.submit(self.proposal("9"))
+        with patch("source_gate.calculate", return_value=dict(ok=False, errors=["invalid"], subtotal=None, tdp=[])):
+            answer = await self.gate.finish("done")
+        self.assertIn("UNVERIFIED DRAFT", answer)
+        self.assertIsNone(self.gate.accepted)
 
 
 class TestQuantityRoundingPermission(unittest.TestCase):
