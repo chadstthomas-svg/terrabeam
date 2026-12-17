@@ -277,6 +277,20 @@ class TestReconciliationRetries(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["ok"])
         self.assertIsNone(self.gate.accepted)
 
+    async def test_malformed_requests_cannot_bypass_cutoff(self):
+        from source_gate import ReconciliationStopped
+        for payload in (dict(update_rows=[]), dict(restore_last_valid=True),
+                        dict(restore_last_valid=True, rows=[])):
+            gate = Gate(self.session)
+            gate.packet = self.gate.packet
+            for _ in range(10):
+                result = json.loads(await gate.submit(payload))
+            self.assertTrue(result["exhausted"])
+            with self.assertRaises(ReconciliationStopped):
+                await gate.submit(payload)
+            good = dict(rows=[dict(id="A", action="keep", reason="same", source="ledger")], subtotal="10")
+            self.assertTrue(json.loads(await gate.submit(good))["ok"])
+
     async def test_nonword_restore_returns_revalidated_result(self):
         good = dict(rows=[dict(id="A", action="keep", reason="same", source="ledger")], subtotal="10")
         await self.gate.submit(good)
@@ -378,6 +392,40 @@ class TestMemoRecovery(unittest.IsolatedAsyncioTestCase):
             xml = doc.read("word/document.xml")
         self.assertIn(b"UNVERIFIED DRAFT", xml)
         self.assertIn(b"$9", xml)
+        self.assertIsNone(self.gate.accepted)
+
+    async def test_terminal_recovery_is_idempotent(self):
+        self.write_memo("Reconciled subtotal: $10")
+        await self.gate.submit(self.proposal("10"))
+        await self.gate.before_final()
+        for _ in range(8):
+            await self.gate.submit(self.proposal("9"))
+        first = await self.gate.finish("done")
+        self.assertIn("Reconciled calculation restored", first)
+        self.assertFalse(self.gate.exhausted)
+        checkpoint = self.gate.memo_checkpoint
+        with patch("source_gate.calculate", side_effect=AssertionError("unexpected revalidation")):
+            self.assertFalse(await self.gate.before_final())
+            self.assertEqual(await self.gate.finish("different"), first)
+        self.assertEqual(self.gate.memo_checkpoint, checkpoint)
+
+    async def test_failed_restore_preserves_verified_checkpoint_and_draft_is_idempotent(self):
+        self.write_memo("Reconciled subtotal: $10")
+        await self.gate.submit(self.proposal("10"))
+        await self.gate.before_final()
+        for _ in range(8):
+            await self.gate.submit(self.proposal("9"))
+        checkpoint = self.gate.memo_checkpoint
+        self.write_memo("Reconciled subtotal: $9")
+        with patch("source_gate.calculate", return_value=dict(ok=False, errors=["invalid"], subtotal=None, tdp=[])):
+            first = await self.gate.finish("done")
+        self.assertIn("UNVERIFIED DRAFT", first)
+        self.assertEqual(self.gate.memo_checkpoint, checkpoint)
+        self.assertTrue(checkpoint["verified"])
+        self.assertFalse(self.gate.exhausted)
+        data = self.output.read_bytes()
+        self.assertEqual(await self.gate.finish("again"), first)
+        self.assertEqual(self.output.read_bytes(), data)
         self.assertIsNone(self.gate.accepted)
 
     async def test_failed_revalidation_never_certifies_old_memo(self):
