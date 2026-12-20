@@ -230,6 +230,10 @@ pub struct RunArgs {
     /// do not use the MTP draft head
     #[arg(long)]
     pub no_mtp: bool,
+    /// conversations served at once, each with its own --ctx (llama.cpp slots): for agent teams such as pi-swarm, whose
+    /// members share one server. The cache holds slots x ctx tokens.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub slots: u32,
     /// do not load the vision projector (mmproj) even when the model has one
     #[arg(long)]
     pub no_vision: bool,
@@ -812,8 +816,25 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
         println!("harness:  {}", proxy::harness_id((!a.lib.no_engram).then_some(format), k, if tool && !a.lib.no_engram { "library" } else { "none" }, keep));
         println!("context:  {} tokens{}{}", ctx, kv.as_deref().map(|k| format!(", {k} KV cache")).unwrap_or_default(),
             m.stretch_at(if chosen.is_hf() { ctx_hf } else { ctx as u64 }).map(|s| format!(", {} x{} past the native {}", s.method, s.factor, s.native)).unwrap_or_default());
+        if a.slots > 1 {
+            println!("slots:    {} conversations at once, {} tokens each ({} cached in all)", a.slots, ctx, ctx as u64 * a.slots as u64);
+        }
         if let Some(ot) = host_ot(&m.host_tensors) {
             println!("host RAM: -ot {ot} ({:.1} GB of {} in system RAM on a GPU machine)", q.host_bytes as f64 / 1e9, q.name);
+        }
+        // a local GGUF: where a mixture-of-experts model larger than the GPU goes
+        let local = Path::new(&a.model);
+        if local.extension().is_some_and(|e| e == "gguf") && local.is_file() && !h.unified() && !a.cpu
+            && matches!(chosen, engine::Engine::LlamaCpp | engine::Engine::Vulkan)
+        {
+            if let Some(p) = crate::moe::layout(local).and_then(|l| crate::moe::plan(l, h.vram_free_mib(), h.ram_avail_mib, 2048, &crate::moe::nodes())) {
+                println!("experts:  {:.1} GB in RAM{}{}, trunk {:.1} GB on the GPU; llama-server {}{}",
+                    p.layout.expert_bytes as f64 / 1e9,
+                    p.node.as_ref().map(|n| format!(" on NUMA node {} ({} cores)", n.id, n.cores)).unwrap_or_default(),
+                    if p.load { ", loaded" } else { ", mapped" }, p.layout.other_bytes as f64 / 1e9,
+                    crate::moe::numactl_prefix(&p).map(|v| format!("under {} ", v.join(" "))).unwrap_or_default(),
+                    crate::moe::server_args(&p, true, &a.extra).join(" "));
+            }
         }
         if let Some(v) = m.mmproj.as_ref().filter(|_| !a.no_vision) {
             println!("vision:   {} ({:.2} GB; --no-vision to leave it out)", v.file, v.bytes as f64 / 1e9);
@@ -849,6 +870,7 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     let mut rt_after: Option<Vec<String>> = None;
     let mut rt_env: Vec<(String, String)> = vec![];
     let mut rt_served: Option<String> = None;
+    let mut relaunch: Option<Launch> = None;
     let (mut child, label, server_log) = if chosen == engine::Engine::Custom {
         let name = rt.map(|r| r.name).unwrap_or("custom");
         let line = a.engine_cmd.clone().or(rt.map(|r| r.cmd.to_string())).context("no command line")?;
@@ -1023,7 +1045,7 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
             }
         }
         let mut args: Vec<String> = vec![
-            "-m".into(), gguf.to_string_lossy().into(), "--jinja".into(), "-c".into(), ctx.to_string(),
+            "-m".into(), gguf.to_string_lossy().into(), "--jinja".into(), "-c".into(), (ctx as u64 * a.slots as u64).to_string(),
             "--host".into(), "127.0.0.1".into(), "--port".into(), iport.to_string(), "--no-webui".into(), "--alias".into(), m.name.clone(),
         ];
         // the model's own sampling defaults; min_p off unless the manifest sets it (llama.cpp's 0.05 is not part of model cards)
@@ -1060,7 +1082,25 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
                 args.extend(["-np".into(), "1".into()]); // the saved cache is slot 0's
             }
         }
+        if a.slots > 1 && !given(&["-np", "--parallel"]) {
+            args.extend(["-np".into(), a.slots.to_string()]);
+        }
         args.extend(launch_mem_args(ctx, h.ram_mib, &h.accel, ssd_stream, &args, &a.extra));
+        // a mixture-of-experts model larger than the GPU: trunk on the GPU, experts loaded into one NUMA node's RAM
+        let moe_plan = if gpu && !h.unified() && !ssd_stream && !a.cpu && !matches!(h.accel, hw::Accel::Adreno) {
+            crate::moe::layout(&gguf).and_then(|l| crate::moe::plan(l, h.vram_free_mib(), h.ram_avail_mib, 2048, &crate::moe::nodes()))
+        } else {
+            None
+        };
+        if let Some(p) = &moe_plan {
+            let help = std::process::Command::new(&server).arg("--help").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+            args.extend(crate::moe::server_args(p, help.contains("--load-mode"), &a.extra));
+            let gb = |b: u64| b as f64 / 1e9;
+            eprintln!("terrabeam: mixture of experts larger than the GPU: trunk {:.1} GB on the GPU, experts {:.1} GB in RAM{}{}, prompt batch {}",
+                gb(p.layout.other_bytes), gb(p.layout.expert_bytes),
+                p.node.as_ref().map(|n| format!(" on NUMA node {} ({} cores)", n.id, n.cores)).unwrap_or_default(),
+                if p.load { ", loaded for the fast CPU kernels" } else { ", mapped (more than RAM holds)" }, p.ubatch);
+        }
         if metal_tbq4_verified && h.ram_mib <= 16 * 1024 && over_ram_launch && ctx >= 131_072 {
             args.extend(metal_tbq4_batch_args(&args, &a.extra));
         }
@@ -1068,10 +1108,14 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
             args.extend(llama_stretch_args(&s));
         }
         args.extend(a.extra.iter().cloned());
-        let log = std::fs::File::create(logf.join("llama-server.log"))?;
         let bindir = server.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let mut cmd = tokio::process::Command::new(&server);
-        cmd.args(&args).stdout(log.try_clone()?).stderr(log).kill_on_drop(true);
+        let mut cmd = Launch {
+            prefix: moe_plan.as_ref().and_then(crate::moe::numactl_prefix).unwrap_or_default(),
+            prog: server.clone(),
+            args,
+            env: vec![],
+            log: logf.join("llama-server.log"),
+        };
         if let Some((f, which)) = &kv_means {
             cmd.env("LLAMA_KV_MEANS", f).env("LLAMA_KV_MEANS_WHICH", which);
             eprintln!("terrabeam: {} cache centered on the model's {which} means ({})", kv.as_deref().unwrap_or("f16"), f.display());
@@ -1081,7 +1125,9 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
             eprintln!("terrabeam: {} cache in the model's calibrated K/V bases ({})", kv.as_deref().unwrap_or("f16"), f.display());
         }
         if let Some(kh) = m.kv_host.as_ref().filter(|_| kv_in_ram) {
-            cmd.envs(&kh.env);
+            for (k_, v) in &kh.env {
+                cmd.env(k_, v);
+            }
             eprintln!("terrabeam: KV cache in system RAM, read in place by the GPU ({})",
                 kh.env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" "));
         }
@@ -1089,12 +1135,14 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
             let lp = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
             cmd.env("LD_LIBRARY_PATH", format!("{}{}{lp}", bindir.display(), if lp.is_empty() { "" } else { ":" }));
         }
-        let child = cmd.spawn().with_context(|| format!("start {}", server.display()))?;
+        let child = cmd.spawn()?;
         eprintln!("terrabeam: starting llama-server ({}{}), log {}", q.name, if mtp.is_some() { " + MTP draft" } else { "" }, logf.join("llama-server.log").display());
         let label = match &adapter {
             Some((n, _, _)) => format!("{} ({} + {n})", m.name, q.name),
             None => format!("{} ({})", m.name, q.name),
         };
+        // the prompt batch of a mixture-of-experts launch steps down when its compute buffer does not fit
+        relaunch = moe_plan.is_some().then_some(cmd);
         (child, label, logf.join("llama-server.log"))
     };
     let upstream = format!("http://127.0.0.1:{iport}");
@@ -1105,6 +1153,14 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     let ename = rt.filter(|_| chosen == engine::Engine::Custom).map(|r| r.name).unwrap_or(chosen.name());
     loop {
         if let Some(st) = child.try_wait()? {
+            let oom = crate::moe::compute_oom(&std::fs::read_to_string(&server_log).unwrap_or_default());
+            if let Some(l) = relaunch.as_mut().filter(|_| oom) {
+                if let Some(ub) = crate::moe::halve_ubatch(&mut l.args) {
+                    eprintln!("terrabeam: the prompt batch's compute buffer does not fit in VRAM beside the cache; retrying with batch {ub}");
+                    child = l.spawn()?;
+                    continue;
+                }
+            }
             bail!("{ename} exited ({st}) while loading; see {}", server_log.display());
         }
         let up = match chosen {
@@ -1244,6 +1300,40 @@ fn past_ram_note(h: &hw::Hw, q: &Quant, gguf: &Path, ssd: bool, extra: &[String]
         n.push_str("; --mlock / --no-mmap / --direct-io load the whole file into memory: drop them to stream from the disk");
     }
     Some(n)
+}
+
+/// A llama-server launch that can be started again (a mixture-of-experts launch retries with a smaller prompt batch).
+struct Launch {
+    /// e.g. numactl pinning to one NUMA node
+    prefix: Vec<String>,
+    prog: PathBuf,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+    log: PathBuf,
+}
+
+impl Launch {
+    fn env(&mut self, k: impl Into<String>, v: impl AsRef<std::ffi::OsStr>) -> &mut Self {
+        self.env.push((k.into(), v.as_ref().to_string_lossy().into_owned()));
+        self
+    }
+    /// Start it; an earlier log is kept as `<log>.prev.log`.
+    fn spawn(&self) -> Result<tokio::process::Child> {
+        if self.log.exists() {
+            let _ = std::fs::rename(&self.log, self.log.with_extension("prev.log"));
+        }
+        let log = std::fs::File::create(&self.log)?;
+        let mut cmd = match self.prefix.split_first() {
+            Some((p, rest)) => {
+                let mut c = tokio::process::Command::new(p);
+                c.args(rest).arg(&self.prog);
+                c
+            }
+            None => tokio::process::Command::new(&self.prog),
+        };
+        cmd.args(&self.args).envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str()))).stdout(log.try_clone()?).stderr(log).kill_on_drop(true);
+        cmd.spawn().with_context(|| format!("start {}", self.prog.display()))
+    }
 }
 
 /// `-ot` value that keeps the manifest's host tensors in system RAM ("pat1=CPU,pat2=CPU"); None when there are none.
@@ -1541,7 +1631,7 @@ impl Files {
 }
 
 /// "...-00001-of-00003.gguf" -> every part; anything else -> itself
-fn split_parts(file: &str) -> Vec<String> {
+pub(crate) fn split_parts(file: &str) -> Vec<String> {
     if let Some(i) = file.rfind("-of-") {
         let (head, tail) = file.split_at(i);
         let n = head.rsplit('-').next().and_then(|x| x.parse::<u32>().ok());
