@@ -300,6 +300,9 @@ pub struct ProxyArgs {
     /// http://127.0.0.1:1234 (LM Studio), http://127.0.0.1:8000 (vLLM); with or without /v1
     #[arg(long)]
     pub upstream: String,
+    /// seconds between SSE keep-alive comments while a streamed upstream request waits for headers (0 disables them)
+    #[arg(long, default_value_t = 10)]
+    pub stream_keepalive: u64,
     /// send memory notes to an upstream that is not on this machine or a private network (off by default: notes are personal,
     /// and a cloud API would receive them inside the prompt). Library passages are public and always allowed.
     #[arg(long)]
@@ -605,7 +608,9 @@ pub async fn proxy_cmd(a: ProxyArgs) -> Result<()> {
     }
     let mem = Arc::new(memory::Memory::open(&home, mode));
     let ledger = load_ledger(&c, &home, &a.harness, &mem).await?;
-    let px = Arc::new(build_px(up.clone(), lib, format, k, format!("proxy -> {up}"), mem, &a.harness, None, false, ledger)?);
+    let mut px = build_px(up.clone(), lib, format, k, format!("proxy -> {up}"), mem, &a.harness, None, false, ledger)?;
+    px.stream_keepalive = Duration::from_secs(a.stream_keepalive);
+    let px = Arc::new(px);
     serve_px(px, &a.host, a.port, None).await
 }
 
