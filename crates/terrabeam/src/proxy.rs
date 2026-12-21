@@ -71,8 +71,10 @@ pub struct Px {
     pub sticky: Mutex<StickyCache>,
     /// long conversations' KV caches on disk (`--kv-disk`): restored before a request, saved after a long one
     pub kvdisk: Option<Arc<crate::kvdisk::KvDisk>>,
-    /// characters per token used by the ledger sliding window when translating token budgets to history bytes
+    /// characters per token used by the history and run sliding windows when translating token budgets to message sizes
     pub window_cpt: usize,
+    /// explicit run window from `--ledger-run-window`; None inherits the effective history window per request
+    pub ledger_run_window: Option<Option<usize>>,
     /// BeamStore TDP backend (`--sql-catalog`), when loaded
     pub beamstore: Option<Arc<beamstore::BeamStore>>,
     /// post-flight number & entity verifier default (`--sql-verify` or `X-Verify: on`)
@@ -907,9 +909,6 @@ impl PrefixHasher {
 /// The sliding window counts characters, at a conservative 2 per token (CSV text is ~1.6, prose ~4.5).
 const WINDOW_CHARS_PER_TOKEN: usize = 2;
 
-/// First history message a sliding window of `wc` characters keeps of messages[first..last_user]. The start moves in blocks
-/// of wc/4 and only by whole messages, computed from the message sizes alone, so consecutive requests send the same prefix
-/// (the server's cache keeps working) until the history has grown by another block. wc = 0 keeps no history.
 /// Drop the oldest history so that what is left (before the last user turn `i`) fits `wt` tokens; the start moves in blocks
 /// at user-turn boundaries (see `window_start`) so consecutive requests keep a common prefix.
 #[cfg(test)]
@@ -917,12 +916,13 @@ fn apply_window(msgs: &mut Vec<Value>, i: usize, wt: usize, extra: &mut Vec<(&'s
     apply_window_with_cpt(msgs, i, wt, WINDOW_CHARS_PER_TOKEN, extra);
 }
 
+/// Drop the oldest history so that what is left (before the last user turn `i`) fits `wt` tokens at `cpt` characters each.
 fn apply_window_with_cpt(msgs: &mut Vec<Value>, i: usize, wt: usize, cpt: usize, extra: &mut Vec<(&'static str, String)>) {
     let first = usize::from(msgs.first().is_some_and(|m| m["role"] == "system"));
     if i <= first {
         return;
     }
-    let chars: Vec<usize> = msgs.iter().map(content_len).collect();
+    let chars: Vec<usize> = msgs.iter().map(message_chars).collect();
     let mut s = window_start(&chars, first, i, wt.saturating_mul(cpt.max(1)));
     while s < i && msgs[s]["role"] != "user" {
         s += 1;
@@ -933,6 +933,193 @@ fn apply_window_with_cpt(msgs: &mut Vec<Value>, i: usize, wt: usize, cpt: usize,
     }
 }
 
+#[derive(Clone, Copy)]
+struct RunStep {
+    start: usize,
+    end: usize,
+    chars: usize,
+}
+
+fn run_steps(msgs: &[Value], first: usize) -> Vec<RunStep> {
+    let mut steps: Vec<RunStep> = Vec::new();
+    for i in first..msgs.len() {
+        let chars = message_chars(&msgs[i]);
+        if msgs[i]["role"] == "assistant" || steps.is_empty() {
+            steps.push(RunStep { start: i, end: i + 1, chars });
+        } else if let Some(step) = steps.last_mut() {
+            step.end = i + 1;
+            step.chars += chars;
+        }
+    }
+    steps
+}
+
+/// Drop whole leading steps of an agent run. The boundary depends only on message sizes, so consecutive requests with a
+/// growing run keep the same first step until the run grows by another block and the upstream prompt cache can reuse it.
+fn apply_run_window_with_cpt(
+    msgs: &mut Vec<Value>, last_user: usize, wt: usize, cpt: usize, extra: &mut Vec<(&'static str, String)>,
+) -> (usize, usize) {
+    let steps = run_steps(msgs, last_user.saturating_add(1));
+    let total_steps = steps.len();
+    if total_steps == 0 {
+        return (0, 0);
+    }
+    let total: usize = steps.iter().map(|step| step.chars).sum();
+    let budget = wt.saturating_mul(cpt.max(1));
+    if total <= budget {
+        return (total_steps, 0);
+    }
+    let block = (budget / 4).max(1);
+    let start_pos = (total - budget).div_ceil(block) * block;
+    let (mut dropped_chars, mut dropped_steps) = (0usize, 0usize);
+    while dropped_steps + 1 < total_steps && dropped_chars < start_pos {
+        dropped_chars += steps[dropped_steps].chars;
+        dropped_steps += 1;
+    }
+    if dropped_steps == 0 {
+        return (total_steps, 0);
+    }
+
+    let run_start = last_user + 1;
+    let keep_start = steps[dropped_steps].start;
+    let note = run_note(msgs, &steps[..dropped_steps], dropped_steps, total_steps);
+    let can_append = msgs.get(last_user).is_some_and(|m| {
+        m["content"].is_string()
+            || m["content"].as_array().is_some_and(|parts| {
+                parts.iter().any(|part| part["type"] == "text" && part["text"].is_string())
+            })
+    });
+    if can_append {
+        let text = history::text_of(&msgs[last_user]);
+        inject::replace_text(msgs, last_user, format!("{text}\n\n{note}"));
+    }
+    msgs.drain(run_start..keep_start);
+    extra.push((
+        "x-terrabeam-run-window",
+        format!("dropped {dropped_steps} of {total_steps} steps ({dropped_chars} chars)"),
+    ));
+    (total_steps, dropped_steps)
+}
+
+fn run_note(msgs: &[Value], steps: &[RunStep], dropped: usize, total: usize) -> String {
+    let mut entries = Vec::new();
+    for step in steps {
+        let results: Vec<&Value> = msgs[step.start..step.end].iter().filter(|m| m["role"] == "tool").collect();
+        let mut used = vec![false; results.len()];
+        for message in &msgs[step.start..step.end] {
+            if message["role"] == "assistant" {
+                let calls = message.get("tool_calls").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+                if calls.is_empty() {
+                    entries.push(format!("said: {}", quoted(&truncate_with_ellipsis(&history::text_of(message), 160))));
+                    continue;
+                }
+                let call_ids: Vec<&str> = calls.iter().filter_map(|call| call["id"].as_str()).collect();
+                for call in calls {
+                    let id = call["id"].as_str();
+                    let matched = id
+                        .and_then(|id| results.iter().enumerate().position(|(i, result)| !used[i] && result["tool_call_id"] == id))
+                        .or_else(|| {
+                            results.iter().enumerate().position(|(i, result)| {
+                                !used[i]
+                                    && result["tool_call_id"].as_str().is_none_or(|result_id| !call_ids.contains(&result_id))
+                            })
+                        });
+                    let name = call["function"]["name"].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+                    let name = truncate_with_ellipsis(&name, 120);
+                    let args = compact_arguments(&call["function"]["arguments"]);
+                    let result = matched.map(|i| {
+                        used[i] = true;
+                        let text = history::text_of(results[i]);
+                        let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+                        format!("{} chars: {}", content_len(results[i]), quoted(&truncate_with_ellipsis(line, 120)))
+                    }).unwrap_or_else(|| "no result".to_string());
+                    entries.push(format!("{name} {args} -> {result}"));
+                }
+            } else if message["role"] != "tool" {
+                let role = message["role"].as_str().unwrap_or("message").split_whitespace().collect::<Vec<_>>().join(" ");
+                let role = truncate_with_ellipsis(&role, 40);
+                entries.push(format!("{role}: {}", quoted(&truncate_with_ellipsis(&history::text_of(message), 160))));
+            }
+        }
+        for (i, result) in results.iter().enumerate() {
+            if !used[i] {
+                let text = history::text_of(result);
+                let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+                entries.push(format!("tool result: {} chars: {}", content_len(result), quoted(&truncate_with_ellipsis(line, 120))));
+            }
+        }
+    }
+
+    let heading = format!("[terrabeam: to fit the context window, the first {dropped} of {total} steps you took since this message are not shown. They were:");
+    let mut first = entries.len();
+    loop {
+        if first == 0 {
+            break;
+        }
+        let candidate = first - 1;
+        if render_run_note(&heading, &entries, candidate).chars().count() > 4_000 {
+            break;
+        }
+        first = candidate;
+    }
+    render_run_note(&heading, &entries, first)
+}
+
+fn render_run_note(heading: &str, entries: &[String], first: usize) -> String {
+    let omitted = first;
+    let left_out = if omitted == 0 { String::new() } else { format!("\n{omitted} earlier entries were left out.") };
+    let lines = entries.iter().enumerate().skip(first).map(|(i, entry)| format!("{}. {entry}", i + 1)).collect::<Vec<_>>().join("\n");
+    format!("{heading}{left_out}\n{lines}\n]")
+}
+
+fn compact_arguments(arguments: &Value) -> String {
+    let compact = match arguments {
+        Value::String(raw) => serde_json::from_str::<Value>(raw).ok().and_then(|v| serde_json::to_string(&v).ok())
+            .unwrap_or_else(|| raw.split_whitespace().collect::<Vec<_>>().join(" ")),
+        Value::Null => String::new(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    truncate_with_ellipsis(&compact, 160)
+}
+
+fn quoted(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_none() {
+        prefix
+    } else if max_chars == 0 {
+        String::new()
+    } else {
+        format!("{}…", prefix.chars().take(max_chars - 1).collect::<String>())
+    }
+}
+
+pub(crate) fn parse_run_window_setting(raw: &str) -> Option<Option<usize>> {
+    if raw.trim().eq_ignore_ascii_case("off") {
+        return Some(None);
+    }
+    match crate::run::parse_ctx(raw.trim()) {
+        Ok(crate::run::CtxArg::Tokens(tokens)) => Some(Some(tokens as usize)),
+        _ => None,
+    }
+}
+
+fn effective_run_window(
+    header: Option<&str>, configured: Option<Option<usize>>, ledger_window: Option<usize>,
+) -> Option<usize> {
+    match header.and_then(parse_run_window_setting) {
+        Some(window) => window,
+        None => configured.unwrap_or_else(|| ledger_window.filter(|tokens| *tokens > 0)),
+    }
+}
+
+/// First history message a sliding window of `wc` characters keeps of messages[first..last_user]. The start moves in blocks
+/// of wc/4 and only by whole messages, computed from `message_chars` alone, so consecutive requests send the same prefix (the
+/// server's cache keeps working) until the history has grown by another block. wc = 0 keeps no history.
 pub fn window_start(chars: &[usize], first: usize, last_user: usize, wc: usize) -> usize {
     let total: usize = chars[first..last_user].iter().sum();
     if total <= wc {
@@ -974,6 +1161,7 @@ impl Px {
             upstream, http: http_client(), eg, tables, format, k, model, served: None, mem, mem_k: 3, history: None, recorder: None,
             library_tool: false, toolset: Default::default(), max_steps: 6, harness: String::new(), cache: Mutex::new((HashMap::new(), VecDeque::new())),
             max_body: 256 << 20, tools: vec![], ledger: None, ledger_tool_context: None, sticky: Mutex::new(StickyCache::default()), kvdisk: None, window_cpt: WINDOW_CHARS_PER_TOKEN,
+            ledger_run_window: None,
             beamstore: None, sql_verify: false, stream_keepalive: Duration::from_secs(10), request_log: false,
             request_log_sink: Arc::new(|line| eprintln!("{line}")),
         }
@@ -989,6 +1177,8 @@ struct RequestLogMeta {
     sent_chars: AtomicUsize,
     sent_calls: AtomicUsize,
     window: Option<String>,
+    run: usize,
+    dropped: usize,
     ledger: String,
     stream: bool,
     sink: Arc<dyn Fn(String) + Send + Sync>,
@@ -999,7 +1189,7 @@ struct RequestLogMeta {
 impl RequestLogMeta {
     fn new(
         px: &Px, id: u64, started: Instant, session: &str, msgs: usize, input_chars: usize, sent_chars: usize,
-        window: Option<String>, ledger: &str, stream: bool,
+        window: Option<String>, run: usize, dropped: usize, ledger: &str, stream: bool,
     ) -> Option<Arc<Self>> {
         if !px.request_log { return None; }
         Some(Arc::new(Self {
@@ -1011,6 +1201,8 @@ impl RequestLogMeta {
             sent_chars: AtomicUsize::new(sent_chars),
             sent_calls: AtomicUsize::new(0),
             window,
+            run,
+            dropped,
             ledger: ledger.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect(),
             stream,
             sink: px.request_log_sink.clone(),
@@ -1035,9 +1227,11 @@ impl RequestLogMeta {
 
     fn prefix(&self) -> String {
         format!(
-            "terrabeam: req {} session={} msgs={} in={} sent={} window={} ledger={} {} -> ",
+            "terrabeam: req {} session={} msgs={} in={} sent={} window={} run={}{} ledger={} {} -> ",
             self.id, self.session, self.msgs, self.input_chars, self.sent_chars.load(Ordering::Relaxed),
-            self.window.as_deref().unwrap_or("full"), self.ledger, if self.stream { "stream" } else { "json" },
+            self.window.as_deref().unwrap_or("full"), self.run,
+            if self.dropped > 0 { format!(" dropped={}", self.dropped) } else { String::new() },
+            self.ledger, if self.stream { "stream" } else { "json" },
         )
     }
 
@@ -1357,7 +1551,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
     let request_number = REQUEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let Ok(mut v) = serde_json::from_slice::<Value>(&body) else {
         let (_, session) = who(&headers, &Value::Null);
-        let log = RequestLogMeta::new(&px, request_number, t0, &session, 0, 0, 0, None, "-", false);
+        let log = RequestLogMeta::new(&px, request_number, t0, &session, 0, 0, 0, None, 0, 0, "-", false);
         return send(px, &headers, body.to_vec(), vec![], None, false, log).await;
     };
     let (received_msgs, input_chars) = v["messages"].as_array().map(|messages| (messages.len(), messages.iter().map(content_len).sum())).unwrap_or((0, 0));
@@ -1416,7 +1610,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
     {
         let message = "ledger_tool_focus cannot promote prior non-text tool results; resend the original multimodal history without focused ledger promotion";
         let response = (StatusCode::BAD_REQUEST, Json(json!({"error": {"message": message, "type": "invalid_request_error"}}))).into_response();
-        if let Some(log) = RequestLogMeta::new(&px, request_number, t0, &session, received_msgs, input_chars, 0, None, "-", v["stream"].as_bool().unwrap_or(false)) {
+        if let Some(log) = RequestLogMeta::new(&px, request_number, t0, &session, received_msgs, input_chars, 0, None, 0, 0, "-", v["stream"].as_bool().unwrap_or(false)) {
             log_text_response(log, StatusCode::BAD_REQUEST, &json!({"error": {"message": message, "type": "invalid_request_error"}}).to_string());
         }
         return response;
@@ -1667,21 +1861,35 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         None => px.ledger.as_ref().and_then(|l| l.cfg.window),
     };
     let log_window = window.as_ref().map(|w| window_label(*w));
+    let run_window = effective_run_window(
+        hdr(&headers, "x-ledger-run-window"),
+        px.ledger_run_window,
+        window,
+    );
     if !tool_passthrough {
-        if let (Some(wt), Some(msgs)) =
-            (window, v.get_mut("messages").and_then(|m| m.as_array_mut()))
-        {
-            if let Some(i) = msgs
-                .iter()
-                .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
-            {
-            apply_window_with_cpt(msgs, i, wt, px.window_cpt, &mut extra);
+        if let Some(wt) = window {
+            if let Some(msgs) = v.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                if let Some(i) = msgs.iter().rposition(|m| m["role"] == "user") {
+                    apply_window_with_cpt(msgs, i, wt, px.window_cpt, &mut extra);
+                }
+            }
         }
-    }
     }
     if tool_focus.is_some() {
         if let Some(messages) = v.get_mut("messages").and_then(Value::as_array_mut) {
             wrap_retained_tool_archives(messages);
+        }
+    }
+    let mut run_count = 0;
+    let mut run_dropped = 0;
+    if let Some(messages) = v.get_mut("messages").and_then(Value::as_array_mut) {
+        if let Some(last_user) = messages.iter().rposition(|m| m["role"] == "user") {
+            run_count = run_steps(messages, last_user + 1).len();
+            if !tool_passthrough {
+                if let Some(wt) = run_window {
+                    (run_count, run_dropped) = apply_run_window_with_cpt(messages, last_user, wt, px.window_cpt, &mut extra);
+                }
+            }
         }
     }
     if !sources.is_empty() {
@@ -1728,7 +1936,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
     let stream = v["stream"].as_bool().unwrap_or(false);
     let sent_chars = v["messages"].as_array().map(|messages| messages.iter().map(content_len).sum()).unwrap_or(0);
     let ledger_header = extra.iter().find(|(k, _)| *k == "x-terrabeam-ledger").map(|(_, v)| v.as_str()).unwrap_or("-");
-    let reqlog = RequestLogMeta::new(&px, request_number, t0, &session, received_msgs, input_chars, sent_chars, log_window, ledger_header, stream);
+    let reqlog = RequestLogMeta::new(&px, request_number, t0, &session, received_msgs, input_chars, sent_chars, log_window, run_count, run_dropped, ledger_header, stream);
     if tool_loop || (has_pre_verify && !stream) {
         return tool_loop_resp(px, headers, v, fin, stream, extra, reqlog).await;
     }
@@ -1929,6 +2137,23 @@ fn content_len(m: &Value) -> usize {
     }
 }
 
+/// Characters that contribute to the prompt representation of a message, including tool calls and reasoning.
+fn message_chars(m: &Value) -> usize {
+    let mut chars = content_len(m);
+    for call in m.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(function) = call.get("function") {
+            chars += function.get("name").and_then(Value::as_str).map_or(0, str::len);
+            chars += function.get("arguments").and_then(Value::as_str).map_or(0, str::len);
+        }
+    }
+    if let Some(reasoning) = m.get("reasoning_content").and_then(Value::as_str)
+        .or_else(|| m.get("reasoning").and_then(Value::as_str))
+    {
+        chars += reasoning.len();
+    }
+    chars
+}
+
 fn clean(h: &HeaderMap) -> HeaderMap {
     let mut out = h.clone();
     for k in [
@@ -1939,6 +2164,7 @@ fn clean(h: &HeaderMap) -> HeaderMap {
         "x-library-tool",
         "x-ledger",
         "x-ledger-window",
+        "x-ledger-run-window",
         "x-ledger-evidence",
         "x-tdp-mode",
         "x-tdp-format",
@@ -2632,8 +2858,64 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         response.bytes().await.unwrap();
         let line = wait_log(&mut rx).await;
-        assert!(line.contains("msgs=2 in=8 sent=8 window=64K ledger=- json -> 200"), "{line}");
+        assert!(line.contains("msgs=2 in=8 sent=8 window=64K run=0 ledger=- json -> 200"), "{line}");
         assert!(line.contains("prompt_tokens=11 completion_tokens=2"), "{line}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_window_trims_upstream_request_and_reports_note_header_and_log() {
+        let seen = Arc::new(Mutex::new(None::<Value>));
+        let seen_headers = Arc::new(Mutex::new(None::<bool>));
+        let s_body = seen.clone();
+        let s_headers = seen_headers.clone();
+        let up = Router::new().route("/v1/chat/completions", post(move |headers: HeaderMap, body: Bytes| {
+            let s_body = s_body.clone();
+            let s_headers = s_headers.clone();
+            async move {
+                *s_body.lock().unwrap() = Some(serde_json::from_slice(&body).unwrap());
+                *s_headers.lock().unwrap() = Some(headers.contains_key("x-ledger-run-window"));
+                Json(json!({"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, up).await.ok() });
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink = Arc::new(move |line| { let _ = tx.send(line); });
+        let home = std::env::temp_dir().join(format!("tb-run-window-e2e-{}", std::process::id()));
+        let mem = Arc::new(memory::Memory::open(&home, memory::Mode::Off));
+        let mut px = Px::new(format!("http://{upstream}"), None, vec![], inject::Format::Tablinum, 3, "test".into(), mem);
+        px.request_log = true;
+        px.request_log_sink = sink;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(Arc::new(px))).await.ok() });
+
+        let mut messages = vec![json!({"role":"user","content":"finish the file"})];
+        for i in 0..3 {
+            messages.push(json!({"role":"assistant","tool_calls":[{"id":format!("call-{i}"),"type":"function",
+                "function":{"name":"write_file","arguments":format!("{{\"blob\":\"{}\"}}", "x".repeat(450))}}]}));
+            messages.push(json!({"role":"tool","tool_call_id":format!("call-{i}"),"content":"file written"}));
+        }
+        let response = reqwest::Client::new().post(format!("http://{proxy}/v1/chat/completions"))
+            .header("x-ledger-window", "0").header("x-ledger-run-window", "512")
+            .json(&json!({"messages":messages})).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let report = response.headers().get("x-terrabeam-run-window").unwrap().to_str().unwrap().to_string();
+        assert!(report.starts_with("dropped 2 of 3 steps ("), "{report}");
+        response.bytes().await.unwrap();
+
+        let upstream_body = seen.lock().unwrap().clone().unwrap();
+        let forwarded = upstream_body["messages"].as_array().unwrap();
+        assert_eq!(forwarded.len(), 3, "user message plus the final assistant/tool step");
+        assert!(forwarded[0]["content"].as_str().unwrap().contains("first 2 of 3 steps"));
+        assert_eq!(forwarded[1]["tool_calls"][0]["id"], "call-2");
+        assert_eq!(forwarded[2]["tool_call_id"], "call-2");
+        assert_eq!(*seen_headers.lock().unwrap(), Some(false), "the private request header is stripped upstream");
+        let line = wait_log(&mut rx).await;
+        assert!(line.contains("window=0 run=3 dropped=2 ledger=- json -> 200"), "{line}");
+        std::fs::remove_dir_all(home).ok();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3904,6 +4186,182 @@ mod tests {
         // short history: nothing dropped; window 0: everything dropped
         assert_eq!(window_start(&chars, 1, last, 10_000_000), 1);
         assert_eq!(window_start(&chars, 1, last, 0), last);
+    }
+
+    #[test]
+    fn run_steps_keep_tool_calls_with_all_parallel_results() {
+        let messages = vec![
+            json!({"role":"user","content":"do it"}),
+            json!({"role":"assistant","tool_calls":[
+                {"id":"a","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a\"}"}},
+                {"id":"b","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"b\"}"}},
+                {"id":"c","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"c\"}"}}
+            ]}),
+            json!({"role":"tool","tool_call_id":"c","content":"result c"}),
+            json!({"role":"tool","tool_call_id":"a","content":"result a"}),
+            json!({"role":"tool","tool_call_id":"b","content":"result b"}),
+            json!({"role":"assistant","content":"finished"}),
+            json!({"role":"tool","tool_call_id":"last","content":"last result"}),
+        ];
+        let steps = run_steps(&messages, 1);
+        assert_eq!(steps.len(), 2);
+        assert_eq!((steps[0].start, steps[0].end), (1, 5), "parallel results share their assistant step");
+        assert_eq!((steps[1].start, steps[1].end), (5, 7), "tool messages follow the preceding assistant");
+        let note = run_note(&messages, &steps[..1], 1, 2);
+        assert!(note.contains("{\"path\":\"a\"} -> 8 chars: \"result a\""), "{note}");
+        assert!(note.contains("{\"path\":\"b\"} -> 8 chars: \"result b\""), "{note}");
+        assert!(note.contains("{\"path\":\"c\"} -> 8 chars: \"result c\""), "{note}");
+
+        let large_args = Value::String(format!("{{\"path\":\"{}\"}}", "é".repeat(200)));
+        let compact = compact_arguments(&large_args);
+        assert_eq!(compact.chars().count(), 160);
+        assert!(compact.ends_with('…'));
+        let long_result = "first non-empty line ".to_string() + &"x".repeat(150);
+        let long_messages = vec![
+            json!({"role":"user","content":"go"}),
+            json!({"role":"assistant","tool_calls":[{"id":"long","type":"function","function":{"name":"read_file","arguments":large_args}}]}),
+            json!({"role":"tool","tool_call_id":"long","content":format!("\n{long_result}")}),
+            json!({"role":"assistant","content":"keep"}),
+        ];
+        let long_steps = run_steps(&long_messages, 1);
+        let long_note = run_note(&long_messages, &long_steps[..1], 1, 2);
+        assert!(long_note.contains("172 chars: "), "{long_note}");
+        assert!(long_note.contains("…\""), "the result line is cut and JSON-quoted: {long_note}");
+
+        let mut trimmed = vec![json!({"role":"user","content":"do it"})];
+        for i in 0..5 {
+            trimmed.push(json!({"role":"assistant","tool_calls":[{"id":format!("call-{i}"),"type":"function",
+                "function":{"name":"read_file","arguments":format!("{{\"path\":\"{}\"}}", "p".repeat(12))}}]}));
+            trimmed.push(json!({"role":"tool","tool_call_id":format!("call-{i}"),"content":"r".repeat(12)}));
+        }
+        let mut extra = Vec::new();
+        let (_, dropped) = apply_run_window_with_cpt(&mut trimmed, 0, 70, 1, &mut extra);
+        assert!(dropped > 0);
+        let kept_ids: std::collections::HashSet<&str> = trimmed.iter().filter(|m| m["role"] == "assistant")
+            .flat_map(|m| m["tool_calls"].as_array().into_iter().flatten())
+            .filter_map(|call| call["id"].as_str()).collect();
+        assert!(trimmed.iter().filter(|m| m["role"] == "tool").all(|m| kept_ids.contains(m["tool_call_id"].as_str().unwrap())));
+    }
+
+    #[test]
+    fn run_window_cut_stays_put_until_the_next_size_block() {
+        let kept = |sizes: &[usize]| {
+            let mut messages = vec![json!({"role":"user","content":"go"})];
+            for (i, size) in sizes.iter().enumerate() {
+                messages.push(json!({"role":"assistant","id":i,"content":"x".repeat(*size)}));
+            }
+            let mut extra = Vec::new();
+            let stats = apply_run_window_with_cpt(&mut messages, 0, 40, 1, &mut extra);
+            let first = messages.iter().find(|m| m["role"] == "assistant").unwrap()["id"].as_u64().unwrap();
+            (first, stats.1)
+        };
+        let start = [10, 10, 10, 10, 25];
+        let base = kept(&start);
+        let mut within = start.to_vec();
+        let mut same = base;
+        for _ in 0..5 {
+            within.push(1);
+            same = kept(&within);
+            assert_eq!(same.0, kept(&start).0, "same first kept step inside one block");
+        }
+        let crossed = kept(&[10, 10, 10, 10, 25, 1, 1, 1, 1, 1, 1]);
+        assert_ne!(crossed.0, kept(&start).0, "crossing the next block moves by whole steps");
+        assert!(crossed.1 > same.1);
+    }
+
+    #[test]
+    fn run_window_keeps_a_single_oversized_last_step() {
+        let mut messages = vec![json!({"role":"user","content":"go"}), json!({"role":"assistant","content":"x".repeat(2_000)})];
+        let mut extra = Vec::new();
+        assert_eq!(apply_run_window_with_cpt(&mut messages, 0, 10, 1, &mut extra), (1, 0));
+        assert_eq!(messages.len(), 2);
+        assert!(extra.is_empty());
+    }
+
+    #[test]
+    fn message_chars_cover_tool_calls_and_reasoning_in_the_history_window() {
+        let message = json!({"role":"assistant","content":"ab","reasoning_content":"xyz","reasoning":"ignored",
+            "tool_calls":[{"function":{"name":"f","arguments":"{}"}}]});
+        assert_eq!(content_len(&message), 2);
+        assert_eq!(message_chars(&message), 8);
+
+        let mut messages = vec![
+            json!({"role":"system","content":"sys"}),
+            json!({"role":"user","content":"old"}),
+            json!({"role":"assistant","tool_calls":[{"id":"large","function":{"name":"write_file","arguments":"x".repeat(800)}}]}),
+            json!({"role":"tool","tool_call_id":"large","content":"done"}),
+            json!({"role":"user","content":"new"}),
+        ];
+        let mut extra = Vec::new();
+        apply_window_with_cpt(&mut messages, 4, 100, 1, &mut extra);
+        assert_eq!(messages.len(), 2, "the earlier large tool call is included in the history budget");
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[1]["content"], "new");
+    }
+
+    #[test]
+    fn run_window_notes_cover_string_and_text_part_users_deterministically() {
+        let base = vec![
+            json!({"role":"user","content":"Please inspect the file."}),
+            json!({"role":"assistant","content":"I read the file and found the parser."}),
+            json!({"role":"assistant","content":"The parser is ready."}),
+        ];
+        let mut first = base.clone();
+        let mut extra = Vec::new();
+        let stats = apply_run_window_with_cpt(&mut first, 0, 1, 1, &mut extra);
+        let note = first[0]["content"].as_str().unwrap();
+        assert_eq!(stats, (2, 1));
+        assert!(note.contains("first 1 of 2 steps"));
+        assert!(note.contains("said: \"I read the file and found the parser.\""));
+
+        let mut repeated = base.clone();
+        let mut repeated_extra = Vec::new();
+        apply_run_window_with_cpt(&mut repeated, 0, 1, 1, &mut repeated_extra);
+        assert_eq!(first, repeated, "the note is byte-identical for the same dropped steps");
+
+        let mut parts = vec![
+            json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,x"}},
+                {"type":"text","text":"Please inspect the file."}]}),
+            base[1].clone(),
+            base[2].clone(),
+        ];
+        let mut part_extra = Vec::new();
+        apply_run_window_with_cpt(&mut parts, 0, 1, 1, &mut part_extra);
+        assert!(parts[0]["content"].as_array().unwrap().iter().any(|p| p["type"] == "image_url"));
+        assert!(parts[0]["content"].as_array().unwrap().iter().any(|p| p["text"].as_str().unwrap_or("").contains("said:")));
+
+        let mut unicode = vec![json!({"role":"user","content":"go"}), json!({"role":"assistant","content":"é".repeat(2_000)}),
+            json!({"role":"assistant","content":"keep"})];
+        let mut unicode_extra = Vec::new();
+        apply_run_window_with_cpt(&mut unicode, 0, 1, 1, &mut unicode_extra);
+        assert!(unicode[0]["content"].as_str().unwrap().contains("…"));
+        assert_eq!(truncate_with_ellipsis(&"é".repeat(200), 120).chars().count(), 120);
+    }
+
+    #[test]
+    fn run_window_note_caps_entries_and_reports_earlier_ones_left_out() {
+        let mut messages = vec![json!({"role":"user","content":"go"})];
+        for _ in 0..45 {
+            messages.push(json!({"role":"assistant","content":"x".repeat(180)}));
+        }
+        messages.push(json!({"role":"assistant","content":"keep"}));
+        let mut extra = Vec::new();
+        apply_run_window_with_cpt(&mut messages, 0, 1, 1, &mut extra);
+        let note = messages[0]["content"].as_str().unwrap().split("\n\n").last().unwrap();
+        assert!(note.chars().count() <= 4_000);
+        assert!(note.contains("earlier entries were left out."), "{note}");
+        assert!(note.contains("said:"), "latest entries remain in the capped note");
+    }
+
+    #[test]
+    fn run_window_settings_resolve_header_flag_and_zero_window() {
+        assert_eq!(parse_run_window_setting("off"), Some(None), "off flag value");
+        assert_eq!(effective_run_window(None, None, Some(8_192)), Some(8_192));
+        assert_eq!(effective_run_window(None, None, Some(0)), None);
+        assert_eq!(effective_run_window(None, None, None), None);
+        assert_eq!(effective_run_window(None, Some(None), Some(8_192)), None);
+        assert_eq!(effective_run_window(Some("1K"), Some(None), Some(8_192)), Some(1_024), "token header overrides off");
+        assert_eq!(effective_run_window(Some("off"), Some(Some(4_096)), Some(8_192)), None, "off header overrides tokens");
     }
 
     #[test]

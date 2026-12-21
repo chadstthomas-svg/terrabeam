@@ -169,6 +169,10 @@ pub struct HarnessArgs {
     /// per request: header X-Ledger-Window (0 = excerpts only) [default: the whole history]
     #[arg(long, value_parser = check_ctx)]
     pub ledger_window: Option<String>,
+    /// window the agent's work since its latest user message (tokens, e.g. 64K), or off; per request: X-Ledger-Run-Window
+    /// [default: the effective --ledger-window value, off when that window is 0 or absent]
+    #[arg(long, value_name = "TOKENS|off", value_parser = check_ledger_run_window)]
+    pub ledger_run_window: Option<String>,
     /// the evidence ledger (current values of the conversation's tables, documents, diagrams and changes, sums and rankings
     /// computed by terrabeam) ahead of the excerpts: on|off; per request: header X-Ledger-Evidence [default: on]
     #[arg(long, value_parser = ["on", "off"])]
@@ -189,7 +193,7 @@ pub struct HarnessArgs {
     /// candidate chunks per sub-question sent to the ledger cross-encoder after RRF pre-ranking (0 = uncapped) [default: 24]
     #[arg(long)]
     pub ledger_cand: Option<usize>,
-    /// characters per token used by `--ledger-window` when sizing the history budget [default: 2]
+    /// characters per token used by `--ledger-window` and `--ledger-run-window` [default: 2]
     #[arg(long)]
     pub ledger_window_cpt: Option<usize>,
     /// BeamStore manifest.toml for the `tdp` semantic SQL/resolve tool
@@ -421,6 +425,7 @@ pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)
     }
     px.ledger = ledger;
     px.window_cpt = h.ledger_window_cpt.unwrap_or(2).max(1);
+    px.ledger_run_window = h.ledger_run_window.as_deref().and_then(proxy::parse_run_window_setting);
     if let Some(want) = spec.and_then(|s| s.id.as_deref()) {
         if want != px.harness {
             eprintln!("terrabeam: note - this model was trained in harness {want}; running it as {}", px.harness);
@@ -1658,6 +1663,16 @@ fn check_ctx(s: &str) -> std::result::Result<String, String> {
     parse_ctx(s).map(|_| s.to_string())
 }
 
+fn check_ledger_run_window(s: &str) -> std::result::Result<String, String> {
+    if s.trim().eq_ignore_ascii_case("off") {
+        return Ok(s.to_string());
+    }
+    match parse_ctx(s)? {
+        CtxArg::Tokens(_) => Ok(s.to_string()),
+        CtxArg::Max => Err(format!("--ledger-run-window {s}: use a number of tokens, 128K or 2M, or off")),
+    }
+}
+
 pub fn parse_ctx(s: &str) -> std::result::Result<CtxArg, String> {
     let t = s.trim().to_ascii_lowercase();
     if t == "max" {
@@ -2120,6 +2135,11 @@ mod spec_tests {
         assert!(perf.no_ledger_rerank);
         assert_eq!(perf.ledger_cand, Some(16));
         assert_eq!(perf.ledger_window_cpt, Some(4));
+        let run_off = T::parse_from(["t", "--ledger-run-window", "off"]).h;
+        assert_eq!(run_off.ledger_run_window.as_deref(), Some("off"));
+        let run_tokens = T::parse_from(["t", "--ledger-run-window", "64K"]).h;
+        assert_eq!(run_tokens.ledger_run_window.as_deref(), Some("64K"));
+        assert!(T::try_parse_from(["t", "--ledger-run-window", "max"]).is_err());
     }
 }
 
