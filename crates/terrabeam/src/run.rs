@@ -307,6 +307,9 @@ pub struct ProxyArgs {
     /// and a cloud API would receive them inside the prompt). Library passages are public and always allowed.
     #[arg(long)]
     pub allow_remote_memory: bool,
+    /// print one stderr line per chat request and failed passthrough request [default: on]
+    #[arg(long, value_parser = ["on", "off"], default_value = "on")]
+    pub request_log: String,
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
     #[arg(long, default_value_t = 8090)]
@@ -610,6 +613,7 @@ pub async fn proxy_cmd(a: ProxyArgs) -> Result<()> {
     let ledger = load_ledger(&c, &home, &a.harness, &mem).await?;
     let mut px = build_px(up.clone(), lib, format, k, format!("proxy -> {up}"), mem, &a.harness, None, false, ledger)?;
     px.stream_keepalive = Duration::from_secs(a.stream_keepalive);
+    px.request_log = a.request_log == "on";
     let px = Arc::new(px);
     serve_px(px, &a.host, a.port, None).await
 }

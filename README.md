@@ -482,6 +482,9 @@ the question, such as a name or place; common words like "what" or "my" don't co
   For streamed chat requests, `--stream-keepalive` sends SSE keep-alive comments while the upstream is still reading the
   prompt (default: 10 seconds; `0` disables them). A request can override the interval with `X-Stream-Keepalive`.
 
+  The proxy logs one line to stderr for each chat request, including prompt size, window, upstream status and timing; use
+  `--request-log off` to disable it. Failed passthrough requests such as model-list errors are logged too.
+
 See [DESIGN.md](DESIGN.md) for details.
 
 </details>
