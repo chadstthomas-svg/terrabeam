@@ -194,8 +194,8 @@ cache side of this is **TurboTerraKV**: caches down to 1 bit per value, the cach
 - **Experts in RAM.** A mixture-of-experts model larger than the GPU runs with its trunk (attention, norms, shared experts)
   on the GPU and its routed experts in system RAM: the CPU runs them for each new token, and long prompts stream them to the
   GPU in 4096-token batches. terrabeam loads the experts rather than mapping them (llama.cpp then repacks them for its fast
-  CPU kernels), pins the server's threads and memory to the NUMA node with the most free memory (with `numactl`), and steps
-  the batch down when its compute buffer does not fit beside the cache. Flags after `--` win (`-ngl`, `-ncmoe`, `-t`, `-ub`,
+  CPU kernels), binds the server's threads to the NUMA node with the most free memory and prefers memory there (with
+  `numactl`), and steps the batch down when its compute buffer does not fit beside the cache. Flags after `--` win (`-ngl`, `-ncmoe`, `-t`, `-ub`,
   `-lm`). NemoChonk Nano 95B-A7B (53 GB GGUF) on a 12 GB RTX A2000 + one Xeon Gold 6248 socket, through terrabeam's proxy:
 
   | terrabeam | prefill, 4K prompt | decode, 1 conversation | decode, 4 at once (total) |
@@ -203,8 +203,8 @@ cache side of this is **TurboTerraKV**: caches down to 1 bit per value, the cach
   | 0.7.4 (llama.cpp's own fit, mapped file) | 126 tok/s | 10.8 tok/s | 15.3 tok/s |
   | experts in RAM | **511 tok/s** | **22.9 tok/s** | **41.6 tok/s** |
 
-- **Several conversations at once.** `--slots N` serves N conversations at once, each with its own `--ctx` (the cache holds N x ctx tokens), so
-  the members of an agent team such as [pi-swarm](https://github.com/huggingface/pi-swarm) share one model. The total
+- **Several conversations at once (llama.cpp only).** `--slots N` serves N conversations at once, each with its own `--ctx`
+  (the cache holds N x ctx tokens), so the members of an agent team such as [pi-swarm](https://github.com/huggingface/pi-swarm) share one model. The total
   rises (NemoChonk Nano above: 23 tok/s alone, 37-42 tok/s in all with four short conversations), but each conversation
   gets only its share: with the experts in RAM, a four-member pi-swarm team at 24-64K context decoded about 7 tok/s per
   member, and finished less work than one agent given the whole model. Use slots to serve several people or light side

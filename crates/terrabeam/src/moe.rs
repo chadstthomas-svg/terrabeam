@@ -10,8 +10,8 @@
 //! | same, batch 4096 | 465-521 | 22-23 |
 //!
 //! - **Load, do not map**: llama.cpp repacks loaded experts for its fast CPU kernels; mapped ones run at half the speed.
-//! - **One NUMA node**: threads and expert memory on one socket (both sockets read across the link: half the speed). The node
-//!   with the most free memory wins; being the GPU's own node made no difference to prefill.
+//! - **One NUMA node**: threads are bound and memory is preferred on one socket (both sockets read across the link: half the
+//!   speed). The node with the most free memory wins; being the GPU's own node made no difference to prefill.
 //! - **All trunk layers on the GPU**: llama.cpp's own fit moves whole layers to the CPU instead (2.4x slower decode).
 //! - **Big prompt batches**: every batch streams each expert to the GPU once, so larger batches prefill faster, as long as VRAM
 //!   holds the larger compute buffer (it grows with the batch and each slot's context); the launch steps down when it does not.
@@ -276,8 +276,8 @@ pub fn server_args(p: &Plan, load_mode: bool, extra: &[String]) -> Vec<String> {
     out
 }
 
-/// `numactl` prefix pinning the server's threads and memory to the plan's node (memory preferred there, so a short node
-/// spills over instead of failing); None without a node or without numactl.
+/// `numactl` prefix binding the server's threads to the plan's node and preferring memory there (a short node spills over
+/// instead of failing); None without a node or without numactl.
 pub fn numactl_prefix(p: &Plan) -> Option<Vec<String>> {
     let n = p.node.as_ref()?;
     let bin = which("numactl")?;
