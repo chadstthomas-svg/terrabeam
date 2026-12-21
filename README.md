@@ -203,10 +203,12 @@ cache side of this is **TurboTerraKV**: caches down to 1 bit per value, the cach
   | 0.7.4 (llama.cpp's own fit, mapped file) | 126 tok/s | 10.8 tok/s | 15.3 tok/s |
   | experts in RAM | **511 tok/s** | **22.9 tok/s** | **41.6 tok/s** |
 
-- **Agent teams.** `--slots N` serves N conversations at once, each with its own `--ctx` (the cache holds N x ctx tokens), so
-  the members of an agent team such as [pi-swarm](https://github.com/huggingface/pi-swarm) share one model: a mixture of
-  experts decodes several conversations for little more than the cost of one (NemoChonk Nano above: 23 tok/s alone,
-  37-42 tok/s in all with four).
+- **Several conversations at once.** `--slots N` serves N conversations at once, each with its own `--ctx` (the cache holds N x ctx tokens), so
+  the members of an agent team such as [pi-swarm](https://github.com/huggingface/pi-swarm) share one model. The total
+  rises (NemoChonk Nano above: 23 tok/s alone, 37-42 tok/s in all with four short conversations), but each conversation
+  gets only its share: with the experts in RAM, a four-member pi-swarm team at 24-64K context decoded about 7 tok/s per
+  member, and finished less work than one agent given the whole model. Use slots to serve several people or light side
+  roles, not to split one task across a team.
 - **Weights on disk.** With `--ssd`, a model larger than RAM runs anyway: llama.cpp maps the file and reads what does not fit
   as it goes. terrabeam takes Q4_K_M unless `--quant` says otherwise, and says how many GB come from which disk (NVMe,
   persistent memory, SSD or hard disk; it warns on a hard disk). Mixture-of-experts models fare best: each token reads only
