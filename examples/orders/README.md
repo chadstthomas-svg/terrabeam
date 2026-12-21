@@ -45,3 +45,20 @@ Use UTF-8 JSON with `sku`, a positive integer `revision` and exactly four string
 | Approval register | `R1 M17 revision 12 approved` |
 
 Prices may be active or expired. Approval status must be approved, draft or withdrawn. IDs use 1–48 ASCII letters, digits, dots, hyphens or underscores. Quantities, revisions and whole USD unit prices are unsigned decimal integers up to 999,999,999 without leading zeros. The file limit is 32 MiB. Each selected register may contain at most 4096 bytes including its heading after identical duplicate lines are removed. Convert other formats using a trusted application before use. This tool does not parse free-form contracts or general spreadsheets.
+
+## Multi-line finance workflow
+
+Use the optional Python host helper [finance.py](finance.py) with a trusted complete snapshot and the BeamStore `ple_tdp` executable built with `cargo build -p beamstore --no-default-features --example ple_tdp`. The helper runs independently of the single-SKU MCP server. It has no write or approval operation.
+
+```python
+from finance import review
+
+lines = [dict(sku="A", current=10, price_cents=25, discount_bp=1000, tax_bp=500,
+              pack_size=6, current_revision=5,
+              revisions=[dict(revision=5, status="approved", quantity=2, unit="pack")])]
+receipt = review(lines, ask, "/trusted/path/to/ple_tdp")
+```
+
+Supply a host callback `ask(prompt)` that returns the model's raw JSON string. Each call receives a single arithmetic problem in individual units and USD cents. The host selects the highest revision per SKU, converts packs, and independently computes the correct signed gross change. No earlier approval survives a newer draft, withdrawal or supersession. If supplied, the trusted current_revision must match the latest snapshot revision. The host must ensure snapshot completeness and provenance. The model never chooses a price, revision, conversion factor or tax rule.
+
+The input accepts one to five distinct SKUs. Price is per individual unit. The example policy rounds discount and then tax on the discounted subtotal to cents, half up per line. Reprice old and new quantities under the same terms. TDP detail rows hold the old booked and new absolute values. Only total/change is a signed net difference. A model mismatch sets requires_review. Never treat the result as an approval. A failed encoder or a changed or incomplete frame aborts the review. Run `python -m unittest test_finance` from this directory.
