@@ -21,6 +21,7 @@ mod packs;
 mod proxy;
 mod run;
 mod runtime;
+mod swarm;
 
 use anyhow::{Context, Result};
 use axum::extract::{Query, State};

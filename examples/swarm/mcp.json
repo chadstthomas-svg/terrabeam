@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "terrabeam-reader": {
+      "command": "terrabeam",
+      "args": ["mcp", "--no-engram", "--memory", "session", "--swarm-id", "demo-001", "--agent-id", "reader"]
+    },
+    "terrabeam-reviewer": {
+      "command": "terrabeam",
+      "args": ["mcp", "--no-engram", "--memory", "session", "--swarm-id", "demo-001", "--agent-id", "reviewer"]
+    }
+  }
+}

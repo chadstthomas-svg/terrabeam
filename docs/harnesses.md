@@ -56,6 +56,10 @@ terrabeam proxy --upstream https://api.example.com        # any OpenAI-compatibl
 
 The client's `Authorization` header is passed through to the upstream server.
 
+## Swarm workers
+
+See [the two-worker MCP example](../examples/swarm/README.md) for private memory, revision-pinned evidence and matching proxy routing headers.
+
 ## Claude Code
 
 ```sh

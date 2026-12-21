@@ -21,6 +21,7 @@ it works with the apps you already use.
 | Query Parquet warehouses & faceted shards via TDP | `terrabeam proxy --upstream http://127.0.0.1:8000 --sql-catalog ./manifest.toml --engram-v2 ./engram_v2 --sql-verify` |
 | Add memory and the library to a server you already run | `terrabeam proxy --upstream http://127.0.0.1:8000` |
 | Give a coding agent the library | `terrabeam mcp --pack agent` |
+| Connect isolated swarm workers | [MCP setup, proxy headers and smoke test](examples/swarm/README.md) |
 
 ## Quick start
 
