@@ -22,6 +22,7 @@ it works with the apps you already use.
 | Add memory and the library to a server you already run | `terrabeam proxy --upstream http://127.0.0.1:8000` |
 | Give a coding agent the library | `terrabeam mcp --pack agent` |
 | Connect isolated swarm workers | [MCP setup, proxy headers and smoke test](examples/swarm/README.md) |
+| Vote across swarm workers | [Blind ballots that flag answers to double-check](examples/swarm/README.md#vote-before-acting) |
 
 ## Quick start
 

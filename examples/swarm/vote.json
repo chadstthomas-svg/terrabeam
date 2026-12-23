@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "terrabeam-reader-1": {
+      "command": "terrabeam",
+      "args": ["mcp", "--no-engram", "--swarm-id", "demo-001", "--agent-id", "reader-1", "--voters", "reader-1,reader-2,reader-3"]
+    },
+    "terrabeam-reader-2": {
+      "command": "terrabeam",
+      "args": ["mcp", "--no-engram", "--swarm-id", "demo-001", "--agent-id", "reader-2", "--voters", "reader-1,reader-2,reader-3"]
+    },
+    "terrabeam-reader-3": {
+      "command": "terrabeam",
+      "args": ["mcp", "--no-engram", "--swarm-id", "demo-001", "--agent-id", "reader-3", "--voters", "reader-1,reader-2,reader-3"]
+    },
+    "terrabeam-lead": {
+      "command": "terrabeam",
+      "args": ["mcp", "--no-engram", "--swarm-id", "demo-001", "--agent-id", "lead", "--voters", "reader-1,reader-2,reader-3"]
+    }
+  }
+}
