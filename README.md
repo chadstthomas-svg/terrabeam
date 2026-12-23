@@ -479,6 +479,9 @@ the question, such as a name or place; common words like "what" or "my" don't co
   With `--library-tool`, the proxy also runs the model's library calls in a loop. Everything else is passed through
   unchanged, streaming included.
 
+  For streamed chat requests, `--stream-keepalive` sends SSE keep-alive comments while the upstream is still reading the
+  prompt (default: 10 seconds; `0` disables them). A request can override the interval with `X-Stream-Keepalive`.
+
 See [DESIGN.md](DESIGN.md) for details.
 
 </details>
