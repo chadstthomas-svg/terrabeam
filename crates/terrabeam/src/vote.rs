@@ -11,7 +11,7 @@ use std::{
 
 pub const VOTE: &str = "swarm_vote";
 pub const TALLY: &str = "swarm_tally";
-const MAX_ITEMS: usize = 64;
+pub(crate) const MAX_ITEMS: usize = 64;
 const MAX_BALLOT: usize = 16384;
 
 #[derive(Clone)]
@@ -29,7 +29,7 @@ fn read(path: &Path) -> Result<Option<Value>> {
 }
 
 /// A required short text. Refused rather than redacted: two different redacted answers would look equal.
-fn field(v: &Value, name: &str, max: usize) -> Result<String> {
+pub(crate) fn field(v: &Value, name: &str, max: usize) -> Result<String> {
     let s = v[name].as_str().map(str::trim).unwrap_or("");
     ensure!(
         !s.is_empty() && s.len() <= max,
@@ -41,7 +41,7 @@ fn field(v: &Value, name: &str, max: usize) -> Result<String> {
 
 /// Count one result per item. `ballots` is in voter order and None marks a voter with no ballot. Missing voters and
 /// skipped items count against agreement. A tie goes to the answer of the earliest listed voter and is never "agreed".
-fn count(voters: &[String], ballots: &[Option<Value>]) -> Vec<Value> {
+pub(crate) fn count(voters: &[String], ballots: &[Option<Value>]) -> Vec<Value> {
     let empty = vec![];
     let mut items: Vec<(&str, Vec<(&str, Vec<&str>, &Value)>)> = vec![];
     for (who, ballot) in voters.iter().zip(ballots) {

@@ -61,6 +61,28 @@ Among lines where the vote claimed a match, it was wrong on 2 of 168 when all fi
 
 Agreement is not proof. Workers on the same model can share a mistake, and it is never approval to act. Votes and results stay under `TERRABEAM_HOME/swarm` with the handoff notes. Test an install with `python3 examples/swarm/vote_smoke.py "$(command -v terrabeam)"`.
 
+## Vote in one call
+
+`swarm_ask` runs the whole vote itself. It sends one question to a model endpoint several times in parallel, counts the answers with the same rules as `swarm_tally`, and returns each item as **agreed**, **check** or **split**. Use it when one agent works alone or may forget to vote. It needs no swarm IDs.
+
+```sh
+terrabeam mcp --no-engram --vote-url http://127.0.0.1:8090/v1 --votes 5 --vote-dir /path/to/task/files
+```
+
+The agent then calls
+
+```json
+{"task":"For each line give the ID of the cheapest record that meets every requirement. ...","items":["line 1","line 2"],"files":["records.jsonl"]}
+```
+
+- **Files.** `--vote-dir` lets a question include text files from that folder, so the agent does not retype records. Paths and links that lead outside it are refused. It is off by default.
+- **Endpoint.** Only the host sets it. Set `TERRABEAM_VOTE_KEY` if it needs a bearer token. The question and files are sent there.
+- **Sampling.** Each answer uses a different seed and the server's own temperature unless you set `--vote-temperature`. If all replies come back word for word the same, nothing is marked agreed and the result carries a warning.
+- **Failures.** An answer that is cut off, unreadable or late counts as a missing vote, never as agreement.
+- **Time.** A call lasts as long as its slowest answer, which can be minutes for a reasoning model. Raise the tool timeout in your MCP client, or lower `--vote-timeout`. One question runs at a time.
+
+Test an install with `python3 examples/swarm/ask_smoke.py "$(command -v terrabeam)"`.
+
 ## Route chat requests through the proxy
 
 Send both `X-Terrabeam-Swarm: demo-001` and `X-Terrabeam-Agent: reader` on chat and memory requests. Keep a stable `X-Session-Id` per conversation. Terrabeam isolates the worker's memory, history and ledger even when two agents send identical prompts and session IDs. It removes the two routing headers before forwarding. Omit both for existing single-client behavior. Header values are routing hints, not authentication. A trusted gateway must assign them and prevent spoofing. MCP and proxy processes do not live-sync memory. Use the explicit handoff tools to share evidence.
