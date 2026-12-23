@@ -17,6 +17,7 @@ mod kvcache;
 mod ledger;
 mod manifest;
 mod mcp;
+mod moe;
 mod memory;
 mod packs;
 mod proxy;
