@@ -24,6 +24,7 @@ mod proxy;
 mod run;
 mod runtime;
 mod swarm;
+mod quotes;
 mod vote;
 
 use anyhow::{Context, Result};
