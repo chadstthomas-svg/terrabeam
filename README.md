@@ -23,6 +23,7 @@ it works with the apps you already use.
 | Give a coding agent the library | `terrabeam mcp --pack agent` |
 | Connect isolated swarm workers | [MCP setup, proxy headers and smoke test](examples/swarm/README.md) |
 | Vote across swarm workers | [Blind ballots that flag answers to double-check](examples/swarm/README.md#vote-before-acting) |
+| Get a voted answer in one call | [Several attempts at one question, compared for you](examples/swarm/README.md#vote-in-one-call) |
 
 ## Quick start
 
