@@ -237,6 +237,9 @@ terrabeam run unsloth/Qwen3-8B-GGUF --ledger auto --ledger-window 64K  # convers
 - **Sliding window.** `--ledger-window 64K` sends only the most recent 64K tokens plus excerpts drawn from the *whole* history;
   the window start moves in blocks, so the cache still holds between moves. With the ledger on, history in context adds little:
   a 128K model answers 100% of Staircase tasks at 1M tokens this way.
+  This window covers the history before the latest user message; `--ledger-run-window` separately limits the agent's work since
+  that message and adds a note describing dropped steps. It defaults to the effective ledger window (off when that window is 0
+  or absent) and can be disabled with `--ledger-run-window off` (or per request with `X-Ledger-Run-Window: off`).
 - **Per request.** Header `X-Ledger: off` (or `"ledger": false`) turns it off; `X-Ledger-Window: 64K` sets the window;
   the response header `x-terrabeam-ledger` reports what was indexed and retrieved.
 - **Tools.** `--ledger tool` gives the model a `recall_conversation` tool instead; `--ledger both` does both.
@@ -505,6 +508,9 @@ the question, such as a name or place; common words like "what" or "my" don't co
   For streamed chat requests, `--stream-keepalive` sends SSE keep-alive comments while the upstream is still reading the
   prompt (default: 10 seconds; `0` disables them). A request can override the interval with `X-Stream-Keepalive`.
 
+  The proxy logs one line to stderr for each chat request, including prompt size, window, upstream status and timing; use
+  `--request-log off` to disable it. Failed passthrough requests such as model-list errors are logged too.
+
 See [DESIGN.md](DESIGN.md) for details.
 
 </details>
@@ -513,7 +519,7 @@ See [DESIGN.md](DESIGN.md) for details.
 
 | Command | What it does |
 |---|---|
-| `terrabeam run <model>` | Runs a model with the library and memory. Flags: `--quant`, `--pack`, `--tables`, `--memory`, `--no-engram`, `--library-tool`, `--client-reasoning`, `--adapter`, `--record`, `--cpu`, `--ctx`, `--kv`, `--kv-disk`, `--ssd`, `--save`, `--ledger`, `--ledger-window`, `--ledger-evidence`, `--tools`, `--engine`, `--engine-cmd`, `--engine-model`, `--hf-repo`, `--slots`, `--port`, `-- <engine args>` |
+| `terrabeam run <model>` | Runs a model with the library and memory. Flags: `--quant`, `--pack`, `--tables`, `--memory`, `--no-engram`, `--library-tool`, `--client-reasoning`, `--adapter`, `--record`, `--cpu`, `--ctx`, `--kv`, `--kv-disk`, `--ssd`, `--save`, `--ledger`, `--ledger-window`, `--ledger-run-window`, `--ledger-evidence`, `--tools`, `--engine`, `--engine-cmd`, `--engine-model`, `--hf-repo`, `--slots`, `--port`, `-- <engine args>` |
 | `terrabeam engines [<model>]` | Lists the engines that can serve a model here, fastest first, with the reason for each one that cannot, and the other runtimes installed; `engines install vllm\|sglang` sets one up, `engines install xe-serve` builds xe-serve for Intel Arc |
 | `terrabeam bench <model>` | Measures each engine that can run the model here and saves the result for `--engine auto` (`--engines`, `--repeats`, `--prompt-tokens`, `--gen`) |
 | `terrabeam proxy --upstream <url>` | Puts the library, memory and BeamStore TDP (`--sql-catalog`, `--engram-v2`, `--sql-verify`) in front of a server you already run (same flags; `--keep-reasoning` to restore reasoning; `--allow-remote-memory` for a non-local upstream) |
