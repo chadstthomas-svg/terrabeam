@@ -1389,9 +1389,19 @@ fn hdr<'a>(h: &'a HeaderMap, k: &str) -> Option<&'a str> {
     h.get(k).and_then(|v| v.to_str().ok()).filter(|s| !s.is_empty())
 }
 
+type ScopeError = (StatusCode, Json<Value>);
+
 /// (user, session): explicit headers, OpenWebUI's forwarded user/chat headers, the OpenAI `user` field, else "default" and a
 /// hash of the conversation's first user message (stable across the turns of one chat for clients that send no ids).
-fn who(h: &HeaderMap, body: &Value) -> (String, String) {
+fn who(h: &HeaderMap, body: &Value) -> Result<(String, String), ScopeError> {
+    let bad = || (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Supply a single valid X-Terrabeam-Swarm and X-Terrabeam-Agent together"}})));
+    let key = |name: &'static str| {
+        let mut values = h.get_all(name).iter();
+        let value = values.next().map(|v| v.to_str().map_err(|_| bad())).transpose()?;
+        if values.next().is_some() { return Err(bad()); }
+        Ok(value)
+    };
+    let worker = crate::swarm::Worker::new(key("x-terrabeam-swarm")?, key("x-terrabeam-agent")?).map_err(|_| bad())?;
     let user = hdr(h, "x-user-id")
         .or(hdr(h, "x-openwebui-user-id"))
         .or(body.get("user").and_then(|u| u.as_str()))
@@ -1409,7 +1419,7 @@ fn who(h: &HeaderMap, body: &Value) -> (String, String) {
                 .unwrap_or_default();
         hex::encode(&sha2::Sha256::digest(first.as_bytes())[..8])
     });
-    (user, session)
+    Ok((worker.map_or_else(|| user.clone(), |w| w.user(&user)), session))
 }
 
 async fn health(State(px): State<Arc<Px>>) -> Json<Value> {
@@ -1456,19 +1466,19 @@ pub async fn retrieve(px: &Px, eg: Arc<engram::Engram>, q: String, k: usize) -> 
     }
 }
 
-async fn mem_list(State(px): State<Arc<Px>>, headers: HeaderMap) -> Json<Value> {
-    let (user, _) = who(&headers, &Value::Null);
-    Json(json!({"mode": px.mem.mode, "user": user, "notes": px.mem.list(&user)}))
+async fn mem_list(State(px): State<Arc<Px>>, headers: HeaderMap) -> Result<Json<Value>, ScopeError> {
+    let (user, _) = who(&headers, &Value::Null)?;
+    Ok(Json(json!({"mode": px.mem.mode, "user": user, "notes": px.mem.list(&user)})))
 }
 
-async fn mem_clear(State(px): State<Arc<Px>>, headers: HeaderMap) -> Json<Value> {
-    let (user, _) = who(&headers, &Value::Null);
-    Json(json!({"deleted": px.mem.delete(&user, None)}))
+async fn mem_clear(State(px): State<Arc<Px>>, headers: HeaderMap) -> Result<Json<Value>, ScopeError> {
+    let (user, _) = who(&headers, &Value::Null)?;
+    Ok(Json(json!({"deleted": px.mem.delete(&user, None)})))
 }
 
-async fn mem_delete(State(px): State<Arc<Px>>, headers: HeaderMap, AxPath(id): AxPath<String>) -> Json<Value> {
-    let (user, _) = who(&headers, &Value::Null);
-    Json(json!({"deleted": px.mem.delete(&user, Some(&id))}))
+async fn mem_delete(State(px): State<Arc<Px>>, headers: HeaderMap, AxPath(id): AxPath<String>) -> Result<Json<Value>, ScopeError> {
+    let (user, _) = who(&headers, &Value::Null)?;
+    Ok(Json(json!({"deleted": px.mem.delete(&user, Some(&id))})))
 }
 
 fn is_off(f: &Option<Value>, h: &str) -> bool {
@@ -1550,7 +1560,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
     let t0 = Instant::now();
     let request_number = REQUEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let Ok(mut v) = serde_json::from_slice::<Value>(&body) else {
-        let (_, session) = who(&headers, &Value::Null);
+        let session = who(&headers, &Value::Null).map(|(_, s)| s).unwrap_or_default();
         let log = RequestLogMeta::new(&px, request_number, t0, &session, 0, 0, 0, None, 0, 0, "-", false);
         return send(px, &headers, body.to_vec(), vec![], None, false, log).await;
     };
@@ -1595,7 +1605,12 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         Some("off" | "0" | "false" | "no") => false,
         _ => px.sql_verify,
     };
-    let (user, session) = who(&headers, &v);
+    static REQ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let req_id = format!("req-{}", REQ_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let (user, session) = match who(&headers, &v) {
+        Ok(scope) => scope,
+        Err(err) => return err.into_response(),
+    };
     let mut extra = vec![("x-terrabeam-harness", px.harness.clone())];
     let mut sources: Vec<String> = vec![];
     if let (Some(h), Some(msgs)) = (&px.history, v.get_mut("messages").and_then(|m| m.as_array_mut())) {
@@ -1922,6 +1937,8 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
     let has_pre_verify = verify_on && !pre_evidence.is_empty();
     // the conversation's cache back from disk when another one holds the slot (the prompt is final here)
     let kv_save = match &px.kvdisk {
+        // Disk snapshots address slot zero and key on the prompt, not the worker.
+        Some(_) if headers.contains_key("x-terrabeam-swarm") => None,
         Some(kd) => kd.before(&px.http, &px.upstream, &v).await,
         None => None,
     };
@@ -1929,7 +1946,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         px: px.clone(), user, session: session.clone(), remember: if mem_on { question } else { None }, mem_on, lib_on, tool_focus, tool_ledger_msgs, prev_user, request,
         sent: if px.recorder.is_some() { v["messages"].as_array().cloned().unwrap_or_default() } else { vec![] },
         tools: v.get("tools").cloned(), sources, hidden: vec![], steps: 1, t0, kv_save,
-        tdp_on, tdp_fmt, verify_on, req_id: format!("req-{request_number}"), verified_status: "none".into(),
+        tdp_on, tdp_fmt, verify_on, req_id, verified_status: "none".into(),
         pre_evidence: if pre_evidence.is_empty() { None } else { Some(pre_evidence) },
         prefetch_ms,
     };
@@ -2159,6 +2176,8 @@ fn clean(h: &HeaderMap) -> HeaderMap {
     for k in [
         "host",
         "content-length",
+        "x-terrabeam-swarm",
+        "x-terrabeam-agent",
         "x-engram",
         "x-memory",
         "x-library-tool",
@@ -2982,6 +3001,29 @@ mod tests {
             .json(&log_request(false)).send().await.unwrap();
         response.bytes().await.unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(150), rx.recv()).await.is_err());
+    }
+
+    #[test]
+    fn swarm_routing_isolated_and_stripped() {
+        let mut h=HeaderMap::new();
+        let body=json!({"messages":[{"role":"user","content":"same prompt"}]});
+        let legacy=who(&h,&body).unwrap();
+        assert_eq!(legacy.0,"default");
+        h.insert("x-terrabeam-swarm","run-1".parse().unwrap());
+        assert!(who(&h,&body).is_err());
+        h.insert("x-terrabeam-agent","reader".parse().unwrap());
+        let worker=who(&h,&body).unwrap();
+        assert_ne!(worker,legacy);
+        assert_eq!(worker,who(&h,&body).unwrap());
+        assert!(!clean(&h).contains_key("x-terrabeam-agent"));
+        assert!(!clean(&h).contains_key("x-terrabeam-swarm"));
+        h.insert("x-terrabeam-agent","writer".parse().unwrap());
+        assert_ne!(worker,who(&h,&body).unwrap());
+        h.insert("x-terrabeam-agent","reader".parse().unwrap());
+        h.insert("x-terrabeam-swarm","run-2".parse().unwrap());
+        assert_ne!(worker,who(&h,&body).unwrap());
+        h.append("x-terrabeam-agent","other".parse().unwrap());
+        assert!(who(&h,&body).is_err());
     }
 
     #[test]
