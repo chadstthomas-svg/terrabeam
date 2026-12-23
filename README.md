@@ -25,6 +25,7 @@ it works with the apps you already use.
 | Vote across swarm workers | [Blind ballots that flag answers to double-check](examples/swarm/README.md#vote-before-acting) |
 | Get a voted answer in one call | [Several attempts at one question, compared for you](examples/swarm/README.md#vote-in-one-call) |
 | Catch misread values | [Quoted values compared with the source records](examples/swarm/README.md#check-quoted-values) |
+| Route a structured order review to Cowork or a swarm | [MCP setup and TDP receipt](examples/orders/README.md) |
 
 ## Quick start
 

@@ -1,0 +1,10 @@
+{
+  "sku": "M17",
+  "revision": 12,
+  "docs": [
+    "Order register\nO1 M17 current 28 units\nO2 M170 current 25 units",
+    "Price schedule\nP0 M17 expired USD 7 per unit\nP1 M17 active USD 19 per unit",
+    "Amendments\nA1 M17 revision 12 requested 17 units\nA2 M17 revision 13 requested 99 units",
+    "Approval register\nR1 M17 revision 12 approved\nR2 M17 revision 13 draft"
+  ]
+}

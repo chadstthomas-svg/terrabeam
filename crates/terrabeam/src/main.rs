@@ -26,6 +26,7 @@ mod runtime;
 mod swarm;
 mod quotes;
 mod vote;
+mod order;
 
 use anyhow::{Context, Result};
 use axum::extract::{Query, State};
