@@ -21,3 +21,13 @@ python3 ../staircase/staircase_client.py --summarize run.jsonl      # per step, 
 
 `--files-dir` writes the office files themselves (needs `openpyxl`, `python-docx`, `python-pptx`); without it only the
 conversation is generated. Names, companies and numbers are fictional; `--company` sets the employer's name.
+
+## Purchase-order submission gate
+
+Run `python3 order_gate.py` here with one JSON object on stdin. The **host** supplies the immutable CSV strings `orders` and `register`, the requested `sku` and an integer `price` per unit. Put only the agent's two proposed file strings in `draft` as `revised.csv` and `decision.json`. Never let a model supply the reference files or price. Release only the returned file strings when the process exits successfully and `released` is true. Keep drafts in a private staging area until then. Failure returns diagnostics and exit code 1.
+
+The order header is `sku,units,owner,state`. The register header is `id,sku,revision,status,measure,value,unit`. Each SKU has one order row. Only approved order records for that SKU at the highest approved revision in units of `each` authorize a change. Drafts and withdrawn records are ineligible. A conflict requires a hold citing all highest approved order records. Without an approved order, hold and cite the latest approved storage capacity records if available. The decision fields are `sku`, `action`, `units`, `change_dollars` and `sources`. This policy requires unsigned whole quantities and an integer unit price. Use a different policy for other schemas or revocation rules.
+
+For in-process use, pass a repair callback to `submit(orders, register, sku, price, draft, repair)`. It receives diagnostics once and must return a fresh draft mapping. A second failure produces no approved files. Keep first-pass scores separate from repaired submissions. This gate is opt-in and does not intercept general proxy traffic.
+
+Run `python3 -m unittest test_order_gate.py` in this directory.
