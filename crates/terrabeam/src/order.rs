@@ -18,7 +18,7 @@ const TITLES: [&str; 4] = [
     "Approval register",
 ];
 #[derive(clap::Args, Clone, Debug)]
-pub struct Options {
+pub struct OrderOptions {
     /// Trusted JSON order snapshot. Enables the read-only review_order tool.
     #[arg(long,requires_all=["cowork_port","swarm_port"])]
     pub order_source: Option<PathBuf>,
@@ -115,7 +115,7 @@ fn select(page: &str, index: usize, source: &Source) -> Result<(String, String, 
     let (key, value) = selected.context("missing target record")?;
     Ok((filter, key, value))
 }
-impl Options {
+impl OrderOptions {
     pub fn load(&self) -> Result<Option<Review>> {
         let Some(path) = &self.order_source else {
             return Ok(None);
@@ -378,7 +378,7 @@ mod tests {
         getrandom::fill(&mut b).unwrap();
         let path = std::env::temp_dir().join(hex::encode(b));
         std::fs::write(&path, data)?;
-        let result = Options {
+        let result = OrderOptions {
             order_source: Some(path.clone()),
             cowork_port: Some(9011),
             swarm_port: Some(9012),

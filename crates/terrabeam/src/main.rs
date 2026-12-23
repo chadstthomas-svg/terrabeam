@@ -1,5 +1,6 @@
 //! terrabeam - one-command runner + engram service for Beam models. See DESIGN.md.
 //! `run` (one-command model runner) and `serve` (engram service; drop-in for Rig's router/engram_serve.py + POST /inject).
+mod ask;
 mod assemble;
 mod bench;
 mod engine;
@@ -16,12 +17,15 @@ mod kvcache;
 mod ledger;
 mod manifest;
 mod mcp;
+mod moe;
 mod memory;
 mod packs;
 mod proxy;
 mod run;
 mod runtime;
 mod swarm;
+mod quotes;
+mod vote;
 mod order;
 
 use anyhow::{Context, Result};
