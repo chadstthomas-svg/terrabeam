@@ -8,16 +8,43 @@ pub const PUT: &str = "swarm_publish";
 pub const GET: &str = "swarm_read";
 #[derive(Clone)]
 pub struct Worker {
-    swarm: String,
-    agent: String,
+    pub(crate) swarm: String,
+    pub(crate) agent: String,
 }
-fn valid(s: &str) -> bool {
+pub(crate) fn valid(s: &str) -> bool {
     (1..=96).contains(&s.len())
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
 }
-fn hash(parts: &[&str]) -> String {
+pub(crate) fn hash(parts: &[&str]) -> String {
     hex::encode(Sha256::digest(serde_json::to_vec(parts).unwrap()))
+}
+/// Write once, atomically and owner-only. False if the file already existed (it is left unchanged).
+pub(crate) fn publish(dir: &Path, path: &Path, note: &Value) -> Result<bool> {
+    fs::create_dir_all(dir)?;
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("random generator unavailable"))?;
+    let tmp = dir.join(format!(".{}", hex::encode(nonce)));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut f = options.open(&tmp)?;
+    let created = (|| -> Result<bool> {
+        f.write_all(&serde_json::to_vec(note)?)?;
+        f.sync_all()?;
+        match fs::hard_link(&tmp, path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    })();
+    drop(f);
+    let _ = fs::remove_file(tmp);
+    created
 }
 impl Worker {
     pub fn new(swarm: Option<&str>, agent: Option<&str>) -> Result<Option<Self>> {
@@ -63,37 +90,12 @@ impl Worker {
                 "expected 1-8192 bytes of evidence"
             );
             let note = json!({"agent":agent,"revision":rev,"evidence":crate::memory::redact(raw)});
-            fs::create_dir_all(&dir)?;
-            let mut nonce = [0u8; 16];
-            getrandom::fill(&mut nonce)
-                .map_err(|_| anyhow::anyhow!("random generator unavailable"))?;
-            let tmp = dir.join(format!(".{}", hex::encode(nonce)));
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
+            if !publish(&dir, &path, &note)? {
+                ensure!(
+                    serde_json::from_slice::<Value>(&fs::read(&path)?)? == note,
+                    "revision conflict, publish a new revision"
+                );
             }
-            let mut f = options.open(&tmp)?;
-            let publish = (|| -> Result<()> {
-                f.write_all(&serde_json::to_vec(&note)?)?;
-                f.sync_all()?;
-                match fs::hard_link(&tmp, &path) {
-                    Ok(()) => (),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        ensure!(
-                            serde_json::from_slice::<Value>(&fs::read(&path)?)? == note,
-                            "revision conflict, publish a new revision"
-                        );
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-                Ok(())
-            })();
-            drop(f);
-            let _ = fs::remove_file(tmp);
-            publish?;
             return Ok(note);
         }
         let note: Value = serde_json::from_slice(&fs::read(path).context("evidence unavailable")?)?;

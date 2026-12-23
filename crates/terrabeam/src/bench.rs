@@ -109,8 +109,12 @@ async fn turn(c: &reqwest::Client, base: &str, messages: &Value, gen: usize, est
                 pt = u["prompt_tokens"].as_u64().or(pt);
                 ct = u["completion_tokens"].as_u64().or(ct);
             }
-            let piece = v["choices"][0]["delta"]["content"].as_str().unwrap_or("");
-            if !piece.is_empty() {
+            // a reasoning model whose thinking cannot be switched off (no enable_thinking in its template) streams it as
+            // reasoning_content: those are generated tokens too, timed the same; only the answer goes into the follow-up
+            let delta = &v["choices"][0]["delta"];
+            let piece = delta["content"].as_str().unwrap_or("");
+            let thought = delta["reasoning_content"].as_str().or(delta["reasoning"].as_str()).unwrap_or("");
+            if !piece.is_empty() || !thought.is_empty() {
                 ttft.get_or_insert(t0.elapsed().as_secs_f64());
                 chunks += 1;
                 text.push_str(piece);

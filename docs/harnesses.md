@@ -58,7 +58,7 @@ The client's `Authorization` header is passed through to the upstream server.
 
 ## Swarm workers
 
-See [the two-worker MCP example](../examples/swarm/README.md) for private memory, revision-pinned evidence and matching proxy routing headers.
+See [the two-worker MCP example](../examples/swarm/README.md) for private memory, revision-pinned evidence and matching proxy routing headers. [Voting](../examples/swarm/README.md#vote-before-acting) compares independent answers and flags the ones to check.
 
 ## Claude Code
 

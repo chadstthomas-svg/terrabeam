@@ -72,6 +72,8 @@ pub struct Px {
     pub beamstore: Option<Arc<beamstore::BeamStore>>,
     /// post-flight number & entity verifier default (`--sql-verify` or `X-Verify: on`)
     pub sql_verify: bool,
+    /// interval for SSE keep-alive comments while a streamed upstream request is waiting for headers
+    pub stream_keepalive: Duration,
 }
 
 const STICKY_MAX_SESS: usize = 8;
@@ -963,7 +965,7 @@ impl Px {
             upstream, http: http_client(), eg, tables, format, k, model, served: None, mem, mem_k: 3, history: None, recorder: None,
             library_tool: false, toolset: Default::default(), max_steps: 6, harness: String::new(), cache: Mutex::new((HashMap::new(), VecDeque::new())),
             max_body: 256 << 20, tools: vec![], ledger: None, ledger_tool_context: None, sticky: Mutex::new(StickyCache::default()), kvdisk: None, window_cpt: WINDOW_CHARS_PER_TOKEN,
-            beamstore: None, sql_verify: false,
+            beamstore: None, sql_verify: false, stream_keepalive: Duration::from_secs(10),
         }
     }
 }
@@ -1176,7 +1178,7 @@ impl Fin {
 /// POST /v1/chat/completions
 async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     let t0 = Instant::now();
-    let Ok(mut v) = serde_json::from_slice::<Value>(&body) else { return send(&px, &headers, body.to_vec(), vec![], None).await };
+    let Ok(mut v) = serde_json::from_slice::<Value>(&body) else { return send(px, &headers, body.to_vec(), vec![], None, false).await };
     // a copy of the request only for the recorder: a long conversation is megabytes
     let request = if px.recorder.is_some() { v.clone() } else { Value::Null };
     let flag = v.as_object_mut().and_then(|o| o.remove("engram"));
@@ -1553,7 +1555,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         return tool_loop_resp(px, headers, v, fin, stream, extra).await;
     }
     let needs_fin = fin.remember.is_some() || px.history.is_some() || px.recorder.is_some() || fin.kv_save.is_some();
-    send(&px, &headers, serde_json::to_vec(&v).unwrap_or(body.to_vec()), extra, needs_fin.then_some(fin)).await
+    send(px, &headers, serde_json::to_vec(&v).unwrap_or(body.to_vec()), extra, needs_fin.then_some(fin), stream).await
 }
 
 /// Each request's `model` becomes the served name (see [`Px::served`]).
@@ -1582,8 +1584,24 @@ async fn forward(State(px): State<Arc<Px>>, req: Request) -> Response {
     }
 }
 
-async fn send(px: &Px, headers: &HeaderMap, body: Vec<u8>, extra: Vec<(&'static str, String)>, fin: Option<Fin>) -> Response {
-    match post_upstream(px, headers, body).await {
+async fn send(px: Arc<Px>, headers: &HeaderMap, body: Vec<u8>, extra: Vec<(&'static str, String)>, fin: Option<Fin>, stream: bool) -> Response {
+    let interval = headers
+        .get("x-stream-keepalive")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(px.stream_keepalive);
+    if stream && !interval.is_zero() {
+        let px2 = px.clone();
+        let headers2 = headers.clone();
+        let mut upstream: UpstreamFuture = Box::pin(async move { post_upstream(&px2, &headers2, body).await });
+        match tokio::time::timeout(interval, &mut upstream).await {
+            Ok(Ok(r)) => return relay(r, extra, fin),
+            Ok(Err(e)) => return (StatusCode::BAD_GATEWAY, format!("upstream: {e}")).into_response(),
+            Err(_) => return keepalive_response(upstream, interval, extra, fin),
+        }
+    }
+    match post_upstream(&px, headers, body).await {
         Ok(r) => relay(r, extra, fin),
         Err(e) => (StatusCode::BAD_GATEWAY, format!("upstream: {e}")).into_response(),
     }
@@ -1593,6 +1611,86 @@ async fn post_upstream(px: &Px, headers: &HeaderMap, body: Vec<u8>) -> reqwest::
     let mut h = clean(headers);
     h.insert("content-type", HeaderValue::from_static("application/json"));
     px.http.post(format!("{}/v1/chat/completions", px.upstream)).headers(h).body(body).send().await
+}
+
+type UpstreamFuture = std::pin::Pin<Box<dyn std::future::Future<Output = reqwest::Result<reqwest::Response>> + Send>>;
+type KeepaliveBody = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
+
+enum KeepaliveState {
+    Waiting { upstream: UpstreamFuture, timer: tokio::time::Interval, fin: Option<Fin> },
+    Relaying(KeepaliveBody),
+    Done,
+}
+
+fn keepalive_response(upstream: UpstreamFuture, interval: Duration, extra: Vec<(&'static str, String)>, fin: Option<Fin>) -> Response {
+    let timer = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    let waiting = KeepaliveState::Waiting { upstream, timer, fin };
+    let comments = futures_util::stream::once(async { Ok::<_, std::io::Error>(Bytes::from_static(b": keep-alive\n\n")) });
+    let body = comments.chain(futures_util::stream::unfold(waiting, |state| async move {
+        match state {
+            KeepaliveState::Waiting { mut upstream, mut timer, fin } => tokio::select! {
+                result = &mut upstream => match result {
+                    Ok(r) if r.status().is_success() => {
+                        let body = keepalive_relay_body(r, fin);
+                        let mut body = body;
+                        match body.next().await {
+                            Some(item) => Some((item, KeepaliveState::Relaying(body))),
+                            None => None,
+                        }
+                    }
+                    Ok(r) => {
+                        let code = r.status().as_u16();
+                        let message = r.text().await.unwrap_or_default();
+                        Some((Ok(upstream_error_event(code, &message)), KeepaliveState::Done))
+                    }
+                    Err(e) => Some((Ok(upstream_error_event(502, &e.to_string())), KeepaliveState::Done)),
+                },
+                _ = timer.tick() => Some((Ok(Bytes::from_static(b": keep-alive\n\n")), KeepaliveState::Waiting { upstream, timer, fin })),
+            },
+            KeepaliveState::Relaying(mut body) => body.next().await.map(|item| (item, KeepaliveState::Relaying(body))),
+            KeepaliveState::Done => None,
+        }
+    }));
+    let mut b = Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .header("x-accel-buffering", "no");
+    for (k, v) in extra {
+        if let Ok(v) = HeaderValue::from_str(&v) {
+            b = b.header(k, v);
+        }
+    }
+    b.body(Body::from_stream(body)).unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+}
+
+fn keepalive_relay_body(r: reqwest::Response, fin: Option<Fin>) -> KeepaliveBody {
+    let Some(fin) = fin else {
+        return Box::pin(r.bytes_stream().map(|item| item.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))));
+    };
+    let tee = Tee { inner: Box::pin(r.bytes_stream()), rd: SseReader::default(), fin: Some(fin) };
+    Box::pin(tee.map(|item| item.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))))
+}
+
+fn upstream_error_event(code: u16, body: &str) -> Bytes {
+    let mut error = serde_json::from_str::<Value>(body).ok().and_then(|v| v.get("error").cloned()).filter(Value::is_object);
+    if let Some(Value::Object(fields)) = error.as_mut() {
+        fields.entry("code").or_insert(json!(code));
+        fields.entry("type").or_insert(json!("upstream_error"));
+    } else {
+        let message = serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|v| match v.get("error") {
+                Some(Value::String(message)) => Some(message.clone()),
+                Some(error) => error.get("message").and_then(Value::as_str).map(str::to_owned),
+                None => v.get("message").and_then(Value::as_str).map(str::to_owned),
+            })
+            .or_else(|| (!body.trim().is_empty()).then(|| body.to_owned()))
+            .unwrap_or_else(|| StatusCode::from_u16(code).map(|s| s.canonical_reason().unwrap_or("upstream error").to_owned()).unwrap_or_else(|_| "upstream error".into()));
+        error = Some(json!({"message": message, "code": code, "type": "upstream_error"}));
+    }
+    let data = serde_json::to_string(&json!({"error": error.unwrap()})).unwrap_or_else(|_| "{\"error\":{\"message\":\"upstream error\",\"code\":502,\"type\":\"upstream_error\"}}".into());
+    Bytes::from(format!("data: {data}\n\ndata: [DONE]\n\n"))
 }
 
 /// Characters of text in a message (string content or text parts), without copying it.
@@ -1621,6 +1719,7 @@ fn clean(h: &HeaderMap) -> HeaderMap {
         "x-tdp-format",
         "x-tdp-prefetch",
         "x-verify",
+        "x-stream-keepalive",
         "connection",
         "transfer-encoding",
         "accept-encoding",
@@ -1975,6 +2074,198 @@ async fn run_loop(px: &Px, headers: &HeaderMap, v: &mut Value, fin: &mut Fin, me
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn start_keepalive_proxy(upstream: std::net::SocketAddr, interval: Duration) -> std::net::SocketAddr {
+        let home = std::env::temp_dir().join(format!("tb-keepalive-{}", std::process::id()));
+        let mem = Arc::new(memory::Memory::open(&home, memory::Mode::Off));
+        let mut px = Px::new(format!("http://{upstream}"), None, vec![], inject::Format::Tablinum, 3, "m".into(), mem);
+        px.stream_keepalive = interval;
+        px.harness = "test-harness".into();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(Arc::new(px))).await.ok() });
+        addr
+    }
+
+    fn stream_request(stream: bool) -> Value {
+        json!({"stream": stream, "messages": [{"role": "user", "content": "hello"}]})
+    }
+
+    #[tokio::test]
+    async fn delayed_stream_headers_get_keepalives_then_exact_upstream_chunks() {
+        let upstream = Router::new().route("/v1/chat/completions", post(|| async {
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            let chunks = futures_util::stream::iter(vec![
+                Ok::<_, std::io::Error>(Bytes::from_static(b"data: first\n\n")),
+                Ok::<_, std::io::Error>(Bytes::from_static(b"data: second\n\n")),
+            ]);
+            let mut response = Response::new(Body::from_stream(chunks));
+            response.headers_mut().insert("content-type", HeaderValue::from_static("text/event-stream"));
+            response
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, upstream).await.ok() });
+        let proxy = start_keepalive_proxy(upstream_addr, Duration::from_millis(200)).await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{proxy}/v1/chat/completions"))
+            .json(&stream_request(true))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-terrabeam-harness"], "test-harness");
+        let body = response.text().await.unwrap();
+        assert!(body.matches(": keep-alive\n\n").count() >= 2, "{body:?}");
+        assert_eq!(body.replace(": keep-alive\n\n", ""), "data: first\n\ndata: second\n\n");
+    }
+
+    #[tokio::test]
+    async fn immediate_stream_headers_pass_through_without_comments() {
+        let upstream = Router::new().route("/v1/chat/completions", post(|| async {
+            let mut response = (StatusCode::CREATED, "data: immediate\n\n").into_response();
+            response.headers_mut().insert("x-upstream-test", HeaderValue::from_static("present"));
+            response
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, upstream).await.ok() });
+        let proxy = start_keepalive_proxy(upstream_addr, Duration::from_millis(200)).await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{proxy}/v1/chat/completions"))
+            .json(&stream_request(true))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.headers()["x-upstream-test"], "present");
+        assert!(!response.text().await.unwrap().contains(": keep-alive"));
+    }
+
+    #[tokio::test]
+    async fn delayed_upstream_error_becomes_sse_error_and_done() {
+        let upstream = Router::new().route("/v1/chat/completions", post(|| async {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            (StatusCode::NOT_FOUND, Json(json!({"error": {"message": "model missing"}}))).into_response()
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, upstream).await.ok() });
+        let proxy = start_keepalive_proxy(upstream_addr, Duration::from_millis(150)).await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{proxy}/v1/chat/completions"))
+            .json(&stream_request(true))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.text().await.unwrap();
+        assert!(body.contains(": keep-alive\n\n"), "{body:?}");
+        let event = body.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+        let event: Value = serde_json::from_str(event).unwrap();
+        assert_eq!(event["error"]["code"], 404);
+        assert_eq!(event["error"]["message"], "model missing");
+        assert_eq!(event["error"]["type"], "upstream_error");
+        assert!(body.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[tokio::test]
+    async fn dropping_stream_body_cancels_pending_upstream_request() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let disconnected_server = disconnected.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 2048];
+            loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                if n == 0 { return; }
+                request.extend_from_slice(&chunk[..n]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..end]);
+                    let content_length = headers.lines().find_map(|line| {
+                        line.split_once(':').filter(|(name, _)| name.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    }).unwrap_or(0);
+                    if request.len() >= end + 4 + content_length { break; }
+                }
+            }
+            loop {
+                match socket.read(&mut chunk).await {
+                    Ok(0) | Err(_) => {
+                        disconnected_server.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        });
+        let proxy = start_keepalive_proxy(upstream_addr, Duration::from_millis(100)).await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{proxy}/v1/chat/completions"))
+            .json(&stream_request(true))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !disconnected.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("upstream socket was not closed after client cancellation");
+    }
+
+    #[tokio::test]
+    async fn disabled_keepalive_and_nonstream_requests_wait_without_comments() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let control_forwarded = Arc::new(AtomicBool::new(false));
+        let capture = control_forwarded.clone();
+        let upstream = Router::new().route("/v1/chat/completions", post(move |headers: HeaderMap| {
+            let capture = capture.clone();
+            async move {
+                capture.store(headers.contains_key("x-stream-keepalive"), Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                (StatusCode::OK, "data: slow\n\n").into_response()
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, upstream).await.ok() });
+        let client = reqwest::Client::new();
+
+        let no_keepalive = start_keepalive_proxy(upstream_addr, Duration::ZERO).await;
+        let response = client
+            .post(format!("http://{no_keepalive}/v1/chat/completions"))
+            .json(&stream_request(true))
+            .send()
+            .await
+            .unwrap();
+        assert!(!response.text().await.unwrap().contains(": keep-alive"));
+
+        let nonstream = start_keepalive_proxy(upstream_addr, Duration::from_millis(100)).await;
+        let response = client
+            .post(format!("http://{nonstream}/v1/chat/completions"))
+            .json(&stream_request(false))
+            .send()
+            .await
+            .unwrap();
+        assert!(!response.text().await.unwrap().contains(": keep-alive"));
+
+        let override_off = start_keepalive_proxy(upstream_addr, Duration::from_millis(100)).await;
+        let response = client
+            .post(format!("http://{override_off}/v1/chat/completions"))
+            .header("x-stream-keepalive", "0")
+            .json(&stream_request(true))
+            .send()
+            .await
+            .unwrap();
+        assert!(!response.text().await.unwrap().contains(": keep-alive"));
+        assert!(!control_forwarded.load(Ordering::SeqCst), "proxy control header reached upstream");
+    }
 
     #[test]
     fn swarm_routing_isolated_and_stripped() {
