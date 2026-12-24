@@ -193,7 +193,8 @@ pub struct HarnessArgs {
     /// candidate chunks per sub-question sent to the ledger cross-encoder after RRF pre-ranking (0 = uncapped) [default: 24]
     #[arg(long)]
     pub ledger_cand: Option<usize>,
-    /// characters per token used by `--ledger-window` and `--ledger-run-window` [default: 2]
+    /// characters per token used by `--ledger-window` and `--ledger-run-window`; ordinary text has about 4, so at the default
+    /// the windows cut at roughly half their size [default: 2]
     #[arg(long)]
     pub ledger_window_cpt: Option<usize>,
     /// BeamStore manifest.toml for the `tdp` semantic SQL/resolve tool
