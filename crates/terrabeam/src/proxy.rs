@@ -909,27 +909,114 @@ impl PrefixHasher {
 /// The sliding window counts characters, at a conservative 2 per token (CSV text is ~1.6, prose ~4.5).
 const WINDOW_CHARS_PER_TOKEN: usize = 2;
 
-/// Drop the oldest history so that what is left (before the last user turn `i`) fits `wt` tokens; the start moves in blocks
-/// at user-turn boundaries (see `window_start`) so consecutive requests keep a common prefix.
+/// Below this many characters a window cannot hold a step and the note about the dropped ones: such a window (0 included)
+/// keeps whole user turns only, and the excerpts stand in for the rest.
+const MIN_STEP_WINDOW_CHARS: usize = 1_000;
+
+/// `apply_window_with_cpt` at the default characters per token.
 #[cfg(test)]
 fn apply_window(msgs: &mut Vec<Value>, i: usize, wt: usize, extra: &mut Vec<(&'static str, String)>) {
     apply_window_with_cpt(msgs, i, wt, WINDOW_CHARS_PER_TOKEN, extra);
 }
 
 /// Drop the oldest history so that what is left (before the last user turn `i`) fits `wt` tokens at `cpt` characters each.
+/// The start moves in blocks (see `window_start`) so consecutive requests keep a common prefix. It falls on a user turn, or,
+/// when it lands inside an agent run, on a whole step of that run: the user message that opened the run (the task) then stays,
+/// with a note about the dropped steps, and comes on top of the window (shortened when it is over half of it). The newest step
+/// of a run that ends the history always stays, like in `apply_run_window_with_cpt`.
 fn apply_window_with_cpt(msgs: &mut Vec<Value>, i: usize, wt: usize, cpt: usize, extra: &mut Vec<(&'static str, String)>) {
     let first = usize::from(msgs.first().is_some_and(|m| m["role"] == "system"));
     if i <= first {
         return;
     }
+    let wc = wt.saturating_mul(cpt.max(1));
     let chars: Vec<usize> = msgs.iter().map(message_chars).collect();
-    let mut s = window_start(&chars, first, i, wt.saturating_mul(cpt.max(1)));
-    while s < i && msgs[s]["role"] != "user" {
-        s += 1;
+    let s = window_start(&chars, first, i, wc);
+    if s == first {
+        return;
     }
-    if s > first {
-        msgs.drain(first..s);
-        extra.push(("x-terrabeam-window", format!("{} of {} history messages sent", i - s, i - first)));
+    let is_user = |k: &usize| msgs[*k]["role"] == "user";
+    let next_user = (s..i).find(is_user).unwrap_or(i);
+    let cut = if s == next_user && s < i { None } else { run_cut(msgs, first, s, next_user, next_user == i) };
+    let Some(cut) = cut.filter(|_| wc >= MIN_STEP_WINDOW_CHARS) else {
+        msgs.drain(first..next_user);
+        extra.push(("x-terrabeam-window", format!("{} of {} history messages sent", i - next_user, i - first)));
+        return;
+    };
+    let kept = i - cut.keep_start + usize::from(cut.opener.is_some());
+    if let Some(u) = cut.opener {
+        let text = history::text_of(&msgs[u]);
+        if let Some(short) = shorten_middle(&text, wc / 2) {
+            inject::replace_text(msgs, u, short);
+        }
+        if let Some(note) = &cut.note {
+            append_note(msgs, u, note);
+        }
+        msgs.drain(u + 1..cut.keep_start);
+        msgs.drain(first..u);
+    } else {
+        msgs.drain(first..cut.keep_start);
+    }
+    extra.push(("x-terrabeam-window", format!("{kept} of {} history messages sent", i - first)));
+}
+
+/// Where the history window cuts into an agent run.
+struct RunCut {
+    /// the user message that opened the run
+    opener: Option<usize>,
+    /// first message of the first step that stays
+    keep_start: usize,
+    /// what the dropped steps did, when there are any
+    note: Option<String>,
+}
+
+/// The cut at the first whole step from message `s` on, in the run that ends before `end`. None: no step stays, and the
+/// history starts at the next user turn instead. `last` marks the run that ends the history: there is no later user turn to
+/// start at, so its newest step always stays. Otherwise a run of one step is a plain reply, not worth its question again.
+fn run_cut(msgs: &[Value], first: usize, s: usize, end: usize, last: bool) -> Option<RunCut> {
+    let opener = (first..s).rev().find(|k| msgs[*k]["role"] == "user");
+    let steps = run_steps(&msgs[..end], opener.map_or(first, |u| u + 1));
+    if steps.is_empty() || (!last && steps.len() == 1) {
+        return None;
+    }
+    let mut dropped = steps.iter().take_while(|step| step.start < s).count();
+    if last {
+        dropped = dropped.min(steps.len() - 1);
+    }
+    let keep_start = steps.get(dropped)?.start;
+    let note = (dropped > 0).then(|| run_note(msgs, &steps[..dropped], dropped, steps.len()));
+    Some(RunCut { opener, keep_start, note })
+}
+
+/// `text` without its middle when it is longer than `max` bytes: the same text always gives the same result, so the prompt
+/// cache holds.
+fn shorten_middle(text: &str, max: usize) -> Option<String> {
+    if text.len() <= max {
+        return None;
+    }
+    let (mut head, mut tail) = (max / 2, text.len() - max / 2);
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    let left_out = text[head..tail].chars().count();
+    let (head, tail) = (&text[..head], &text[tail..]);
+    Some(format!("{head}\n[terrabeam: to fit the context window, {left_out} characters in the middle of this message are not shown]\n{tail}"))
+}
+
+/// Append a note to the text of message `k`; a message without text stays as it is.
+fn append_note(msgs: &mut [Value], k: usize, note: &str) {
+    let can_append = msgs.get(k).is_some_and(|m| {
+        m["content"].is_string()
+            || m["content"].as_array().is_some_and(|parts| {
+                parts.iter().any(|part| part["type"] == "text" && part["text"].is_string())
+            })
+    });
+    if can_append {
+        let text = history::text_of(&msgs[k]);
+        inject::replace_text(msgs, k, format!("{text}\n\n{note}"));
     }
 }
 
@@ -983,16 +1070,7 @@ fn apply_run_window_with_cpt(
     let run_start = last_user + 1;
     let keep_start = steps[dropped_steps].start;
     let note = run_note(msgs, &steps[..dropped_steps], dropped_steps, total_steps);
-    let can_append = msgs.get(last_user).is_some_and(|m| {
-        m["content"].is_string()
-            || m["content"].as_array().is_some_and(|parts| {
-                parts.iter().any(|part| part["type"] == "text" && part["text"].is_string())
-            })
-    });
-    if can_append {
-        let text = history::text_of(&msgs[last_user]);
-        inject::replace_text(msgs, last_user, format!("{text}\n\n{note}"));
-    }
+    append_note(msgs, last_user, &note);
     msgs.drain(run_start..keep_start);
     extra.push((
         "x-terrabeam-run-window",
@@ -4228,6 +4306,138 @@ mod tests {
         // short history: nothing dropped; window 0: everything dropped
         assert_eq!(window_start(&chars, 1, last, 10_000_000), 1);
         assert_eq!(window_start(&chars, 1, last, 0), last);
+    }
+
+    /// `n` agent steps of about `size` characters: an assistant message with two tool calls, and both results.
+    fn agent_steps(tag: &str, n: usize, size: usize) -> Vec<Value> {
+        (0..n).flat_map(|k| {
+            let call = |c: &str| json!({"id": format!("{tag}{k}{c}"), "type": "function",
+                "function": {"name": "read_file", "arguments": format!("{{\"path\":\"{tag}{k}{c}.rs\"}}")}});
+            let result = |c: &str| json!({"role": "tool", "tool_call_id": format!("{tag}{k}{c}"), "content": "r".repeat(size / 2)});
+            [json!({"role": "assistant", "content": "", "tool_calls": [call("a"), call("b")]}), result("a"), result("b")]
+        }).collect()
+    }
+
+    /// The conversation as the history window (tokens, at the default 2 characters each) sends it, and the response header.
+    fn windowed(history: &[Value], next: &str, wt: usize) -> (Vec<Value>, Option<String>) {
+        let mut msgs = history.to_vec();
+        msgs.push(json!({"role": "user", "content": next}));
+        let (i, mut extra) = (msgs.len() - 1, vec![]);
+        apply_window(&mut msgs, i, wt, &mut extra);
+        assert_eq!(msgs.last().unwrap()["content"], next, "the new user message is untouched");
+        assert_tools_paired(&msgs);
+        (msgs, extra.into_iter().find(|(k, _)| *k == "x-terrabeam-window").map(|(_, v)| v))
+    }
+
+    /// Every tool result directly follows the assistant message that called it, and every call has its result.
+    fn assert_tools_paired(msgs: &[Value]) {
+        let mut open: Vec<String> = vec![];
+        for m in msgs {
+            if m["role"] == "tool" {
+                let id = m["tool_call_id"].as_str().unwrap();
+                let k = open.iter().position(|o| o == id).unwrap_or_else(|| panic!("result {id} without its call"));
+                open.remove(k);
+                continue;
+            }
+            assert!(open.is_empty(), "calls without results: {open:?}");
+            open = m["tool_calls"].as_array().into_iter().flatten().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+        }
+        assert!(open.is_empty(), "calls without results: {open:?}");
+    }
+
+    fn agent_chat(steps: usize, size: usize) -> Vec<Value> {
+        let mut history = vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "Fix the parser."})];
+        history.extend(agent_steps("s", steps, size));
+        history.push(json!({"role": "assistant", "content": "The parser is fixed."}));
+        history
+    }
+
+    #[test]
+    fn the_window_keeps_the_task_and_the_recent_steps_of_an_agent_run() {
+        // 20 steps of 4,000 characters and the final answer, window 32,768 characters: no user turn is left inside it
+        let history = agent_chat(20, 4_000);
+        let (sent, header) = windowed(&history, "Now add a test.", 16_384);
+        assert_eq!(sent[0], history[0]);
+        let task = sent[1]["content"].as_str().unwrap();
+        assert!(task.starts_with("Fix the parser.\n\n[terrabeam: to fit the context window, the first "), "{task}");
+        assert!(task.contains("first 13 of 21 steps") && task.contains("read_file {\"path\":\"s12b.rs\"} -> 2000 chars"), "{task}");
+        assert_eq!(sent[2]["role"], "assistant", "the kept part starts at a whole step");
+        let kept = &sent[2..sent.len() - 1];
+        assert_eq!(kept, &history[history.len() - kept.len()..], "the newest steps are sent as they are");
+        let size: usize = kept.iter().map(message_chars).sum();
+        assert!(size <= 32_768 && size > 32_768 / 2, "kept {size}");
+        assert_eq!(header.unwrap(), format!("{} of {} history messages sent", kept.len() + 1, history.len() - 1));
+    }
+
+    #[test]
+    fn the_window_keeps_an_agent_run_whose_steps_are_larger_than_the_window() {
+        // 10 history messages, about 175,000 characters: "0 of 10 history messages sent" before
+        let mut history = vec![json!({"role": "user", "content": "Fix the parser."})];
+        history.extend(agent_steps("s", 3, 58_000));
+        let (sent, header) = windowed(&history, "Go on.", 16_384);
+        assert!(sent[0]["content"].as_str().unwrap().contains("the first 2 of 3 steps"));
+        assert_eq!(&sent[1..4], &history[7..], "the newest step stays though it is over the window");
+        assert_eq!(header.unwrap(), "4 of 10 history messages sent");
+        // one step only: nothing to drop but the run is not wiped
+        assert_eq!(windowed(&history[..4], "Go on.", 16_384).0[..4], history[..4]);
+    }
+
+    #[test]
+    fn the_window_prefix_of_an_agent_run_is_stable_over_turns() {
+        let mut history = agent_chat(20, 4_000);
+        let (mut previous, _) = windowed(&history, "turn 0", 16_384);
+        let mut moves = 0;
+        for turn in 1..=40 {
+            history.push(json!({"role": "user", "content": format!("turn {}", turn - 1)}));
+            history.push(json!({"role": "assistant", "content": "a".repeat(990)}));
+            let (sent, _) = windowed(&history, &format!("turn {turn}"), 16_384);
+            assert!(sent.len() > 4, "turn {turn}: {} messages", sent.len());
+            if !sent.starts_with(&previous) {
+                moves += 1;
+            }
+            previous = sent;
+        }
+        // 40 turns of about 1,000 characters move the start by blocks of 8,192
+        assert!((1..=6).contains(&moves), "the prefix changed {moves} times in 40 turns");
+    }
+
+    #[test]
+    fn the_window_keeps_steps_when_the_cut_lands_in_an_earlier_run() {
+        // the next turn of an agent chat: a short exchange after the long run is a user turn, but the run must not go for it
+        let mut history = agent_chat(20, 4_000);
+        history.push(json!({"role": "user", "content": "Thanks. Is it fast?"}));
+        history.push(json!({"role": "assistant", "content": "Yes."}));
+        let (sent, _) = windowed(&history, "Good.", 16_384);
+        assert!(sent[1]["content"].as_str().unwrap().starts_with("Fix the parser."));
+        assert!(sent.iter().filter(|m| m["role"] == "tool").count() >= 8);
+        // two runs: the one before the cut goes, the cut one keeps its own task
+        let mut two = agent_chat(20, 4_000);
+        two.push(json!({"role": "user", "content": "Now the lexer."}));
+        two.extend(agent_steps("t", 20, 4_000));
+        let (sent, _) = windowed(&two, "Go on.", 16_384);
+        assert!(sent[1]["content"].as_str().unwrap().starts_with("Now the lexer.\n\n[terrabeam: "));
+        assert_eq!(sent.iter().filter(|m| m["role"] == "user").count(), 2);
+    }
+
+    #[test]
+    fn the_window_shortens_an_opening_message_over_half_its_size() {
+        // a pasted document must not come back whole on top of the window
+        let mut history = agent_chat(20, 4_000);
+        history[1] = json!({"role": "user", "content": format!("HEAD{}Fix the parser.", "é".repeat(100_000))});
+        let (sent, _) = windowed(&history, "Go on.", 16_384);
+        let task = sent[1]["content"].as_str().unwrap();
+        assert!(task.starts_with("HEADé") && task.contains("éFix the parser.\n\n[terrabeam: "));
+        assert!(task.contains(" characters in the middle of this message are not shown]"));
+        assert!(task.len() < 32_768 / 2 + 200 + 4 * 4_000, "{} bytes", task.len());
+    }
+
+    #[test]
+    fn a_zero_window_still_sends_no_history() {
+        let history = agent_chat(20, 4_000);
+        let (sent, header) = windowed(&history, "Go on.", 0);
+        assert_eq!(sent.len(), 2, "system and the new user message");
+        assert_eq!(sent[0], history[0]);
+        assert_eq!(header.unwrap(), format!("0 of {} history messages sent", history.len() - 1));
     }
 
     #[test]

@@ -238,6 +238,14 @@ terrabeam run unsloth/Qwen3-8B-GGUF --ledger auto --ledger-window 64K  # convers
 - **Sliding window.** `--ledger-window 64K` sends only the most recent 64K tokens plus excerpts drawn from the *whole* history;
   the window start moves in blocks, so the cache still holds between moves. With the ledger on, history in context adds little:
   a 128K model answers 100% of Staircase tasks at 1M tokens this way.
+  The size is an estimate at 2 characters per token, so for ordinary text (about 4) the window starts cutting at roughly half
+  the tokens its name says; dense text such as CSV comes closer. `--ledger-window-cpt 4` changes the estimate.
+  History is dropped in whole user turns. When the cut lands inside an agent's run (one user message, then many tool calls),
+  whole steps are dropped instead: the newest ones stay, tool calls stay with their results, and the message that started the
+  run stays with a note describing the dropped steps. That message and the note come on top of the window (the message is
+  shortened in the middle if it is over half the window), and the newest step of the latest run stays even if it is larger
+  than the window. `--ledger-window 0` sends no history, only excerpts. The response header `x-terrabeam-window` reports how
+  many history messages were sent.
   This window covers the history before the latest user message; `--ledger-run-window` separately limits the agent's work since
   that message and adds a note describing dropped steps. It defaults to the effective ledger window (off when that window is 0
   or absent) and can be disabled with `--ledger-run-window off` (or per request with `X-Ledger-Run-Window: off`).
