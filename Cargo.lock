@@ -534,7 +534,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "beamstore"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "bytes",
  "duckdb",
@@ -1237,7 +1237,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "engram"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "arrow-array 57.3.2",
@@ -3712,7 +3712,7 @@ dependencies = [
 
 [[package]]
 name = "terrabeam"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "axum",
