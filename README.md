@@ -238,7 +238,9 @@ terrabeam run unsloth/Qwen3-8B-GGUF --ledger auto --ledger-window 64K  # convers
 - **Sliding window.** `--ledger-window 64K` sends only the most recent 64K tokens plus excerpts drawn from the *whole* history;
   the window start moves in blocks, so the cache still holds between moves. With the ledger on, history in context adds little:
   a 128K model answers 100% of Staircase tasks at 1M tokens this way.
-  The size is an estimate at 2 characters per token, so for ordinary text (about 4) the window starts cutting at roughly half
+  `--ledger-window auto` sizes it from the running model instead: everything is sent, without excerpts, until the model's own
+  context is full ([details](docs/guides/engines/proxy-existing-server.md)).
+  A size in tokens is an estimate at 2 characters per token, so for ordinary text (about 4) the window starts cutting at roughly half
   the tokens its name says; dense text such as CSV comes closer. `--ledger-window-cpt 4` changes the estimate.
   History is dropped in whole user turns. When the cut lands inside an agent's run (one user message, then many tool calls),
   whole steps are dropped instead: the newest ones stay, tool calls stay with their results, and the message that started the
