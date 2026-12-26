@@ -984,7 +984,7 @@ fn run_cut(msgs: &[Value], first: usize, s: usize, end: usize, last: bool) -> Op
         dropped = dropped.min(steps.len() - 1);
     }
     let keep_start = steps.get(dropped)?.start;
-    let note = (dropped > 0).then(|| run_note(msgs, &steps[..dropped], dropped, steps.len()));
+    let note = (dropped > 0).then(|| run_note(msgs, &steps[..dropped], dropped));
     Some(RunCut { opener, keep_start, note })
 }
 
@@ -1069,7 +1069,7 @@ fn apply_run_window_with_cpt(
 
     let run_start = last_user + 1;
     let keep_start = steps[dropped_steps].start;
-    let note = run_note(msgs, &steps[..dropped_steps], dropped_steps, total_steps);
+    let note = run_note(msgs, &steps[..dropped_steps], dropped_steps);
     append_note(msgs, last_user, &note);
     msgs.drain(run_start..keep_start);
     extra.push((
@@ -1079,7 +1079,7 @@ fn apply_run_window_with_cpt(
     (total_steps, dropped_steps)
 }
 
-fn run_note(msgs: &[Value], steps: &[RunStep], dropped: usize, total: usize) -> String {
+fn run_note(msgs: &[Value], steps: &[RunStep], dropped: usize) -> String {
     let mut entries = Vec::new();
     for step in steps {
         let results: Vec<&Value> = msgs[step.start..step.end].iter().filter(|m| m["role"] == "tool").collect();
@@ -1128,7 +1128,8 @@ fn run_note(msgs: &[Value], steps: &[RunStep], dropped: usize, total: usize) -> 
         }
     }
 
-    let heading = format!("[terrabeam: to fit the context window, the first {dropped} of {total} steps you took since this message are not shown. They were:");
+    // no total here: it grows with every step, and a changed note makes the server read the whole run again
+    let heading = format!("[terrabeam: to fit the context window, the first {dropped} steps you took since this message are not shown. They were:");
     let mut first = entries.len();
     loop {
         if first == 0 {
@@ -3006,7 +3007,7 @@ mod tests {
         let upstream_body = seen.lock().unwrap().clone().unwrap();
         let forwarded = upstream_body["messages"].as_array().unwrap();
         assert_eq!(forwarded.len(), 3, "user message plus the final assistant/tool step");
-        assert!(forwarded[0]["content"].as_str().unwrap().contains("first 2 of 3 steps"));
+        assert!(forwarded[0]["content"].as_str().unwrap().contains("first 2 steps"));
         assert_eq!(forwarded[1]["tool_calls"][0]["id"], "call-2");
         assert_eq!(forwarded[2]["tool_call_id"], "call-2");
         assert_eq!(*seen_headers.lock().unwrap(), Some(false), "the private request header is stripped upstream");
@@ -4360,7 +4361,7 @@ mod tests {
         assert_eq!(sent[0], history[0]);
         let task = sent[1]["content"].as_str().unwrap();
         assert!(task.starts_with("Fix the parser.\n\n[terrabeam: to fit the context window, the first "), "{task}");
-        assert!(task.contains("first 13 of 21 steps") && task.contains("read_file {\"path\":\"s12b.rs\"} -> 2000 chars"), "{task}");
+        assert!(task.contains("first 13 steps") && task.contains("read_file {\"path\":\"s12b.rs\"} -> 2000 chars"), "{task}");
         assert_eq!(sent[2]["role"], "assistant", "the kept part starts at a whole step");
         let kept = &sent[2..sent.len() - 1];
         assert_eq!(kept, &history[history.len() - kept.len()..], "the newest steps are sent as they are");
@@ -4375,7 +4376,7 @@ mod tests {
         let mut history = vec![json!({"role": "user", "content": "Fix the parser."})];
         history.extend(agent_steps("s", 3, 58_000));
         let (sent, header) = windowed(&history, "Go on.", 16_384);
-        assert!(sent[0]["content"].as_str().unwrap().contains("the first 2 of 3 steps"));
+        assert!(sent[0]["content"].as_str().unwrap().contains("the first 2 steps"));
         assert_eq!(&sent[1..4], &history[7..], "the newest step stays though it is over the window");
         assert_eq!(header.unwrap(), "4 of 10 history messages sent");
         // one step only: nothing to drop but the run is not wiped
@@ -4459,7 +4460,7 @@ mod tests {
         assert_eq!(steps.len(), 2);
         assert_eq!((steps[0].start, steps[0].end), (1, 5), "parallel results share their assistant step");
         assert_eq!((steps[1].start, steps[1].end), (5, 7), "tool messages follow the preceding assistant");
-        let note = run_note(&messages, &steps[..1], 1, 2);
+        let note = run_note(&messages, &steps[..1], 1);
         assert!(note.contains("{\"path\":\"a\"} -> 8 chars: \"result a\""), "{note}");
         assert!(note.contains("{\"path\":\"b\"} -> 8 chars: \"result b\""), "{note}");
         assert!(note.contains("{\"path\":\"c\"} -> 8 chars: \"result c\""), "{note}");
@@ -4476,7 +4477,7 @@ mod tests {
             json!({"role":"assistant","content":"keep"}),
         ];
         let long_steps = run_steps(&long_messages, 1);
-        let long_note = run_note(&long_messages, &long_steps[..1], 1, 2);
+        let long_note = run_note(&long_messages, &long_steps[..1], 1);
         assert!(long_note.contains("172 chars: "), "{long_note}");
         assert!(long_note.contains("…\""), "the result line is cut and JSON-quoted: {long_note}");
 
@@ -4522,6 +4523,27 @@ mod tests {
     }
 
     #[test]
+    fn run_window_note_stays_the_same_until_the_cut_moves() {
+        // 4-character steps in a 160-character window: the cut moves once per 10 steps
+        let request = |steps: usize| {
+            let mut messages = vec![json!({"role":"user","content":"task"})];
+            messages.extend((0..steps).map(|n| json!({"role":"assistant","content":format!("s{n:03}")})));
+            let mut extra = Vec::new();
+            let (_, dropped) = apply_run_window_with_cpt(&mut messages, 0, 160, 1, &mut extra);
+            (dropped, messages)
+        };
+        let mut compared = 0;
+        for steps in 41..120 {
+            let ((d1, before), (d2, after)) = (request(steps), request(steps + 1));
+            if d1 > 0 && d1 == d2 {
+                compared += 1;
+                assert_eq!(before[..], after[..before.len()], "one more step must only extend the prompt ({steps} steps)");
+            }
+        }
+        assert!(compared > 50, "{compared}");
+    }
+
+    #[test]
     fn run_window_keeps_a_single_oversized_last_step() {
         let mut messages = vec![json!({"role":"user","content":"go"}), json!({"role":"assistant","content":"x".repeat(2_000)})];
         let mut extra = Vec::new();
@@ -4563,7 +4585,7 @@ mod tests {
         let stats = apply_run_window_with_cpt(&mut first, 0, 1, 1, &mut extra);
         let note = first[0]["content"].as_str().unwrap();
         assert_eq!(stats, (2, 1));
-        assert!(note.contains("first 1 of 2 steps"));
+        assert!(note.contains("first 1 steps"));
         assert!(note.contains("said: \"I read the file and found the parser.\""));
 
         let mut repeated = base.clone();
