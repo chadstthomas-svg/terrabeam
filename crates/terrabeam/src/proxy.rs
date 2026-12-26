@@ -13,7 +13,7 @@
 use crate::assemble::{Assembled, SseReader};
 use crate::history::{History, Lru};
 use crate::record::{Exchange, Recorder};
-use crate::{env, history, inject, ledger, libtools, memory};
+use crate::{env, history, inject, ledger, libtools, memory, window};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -73,6 +73,8 @@ pub struct Px {
     pub kvdisk: Option<Arc<crate::kvdisk::KvDisk>>,
     /// characters per token used by the history and run sliding windows when translating token budgets to message sizes
     pub window_cpt: usize,
+    /// `--ledger-window auto`: the window follows the running model's context (see `window`)
+    pub auto_window: Option<Arc<window::Auto>>,
     /// explicit run window from `--ledger-run-window`; None inherits the effective history window per request
     pub ledger_run_window: Option<Option<usize>>,
     /// BeamStore TDP backend (`--sql-catalog`), when loaded
@@ -932,9 +934,13 @@ fn apply_window_with_cpt(msgs: &mut Vec<Value>, i: usize, wt: usize, cpt: usize,
     let wc = wt.saturating_mul(cpt.max(1));
     let chars: Vec<usize> = msgs.iter().map(message_chars).collect();
     let s = window_start(&chars, first, i, wc);
-    if s == first {
-        return;
+    if s > first {
+        cut_history(msgs, first, i, s, wc, extra);
     }
+}
+
+/// Drop the history before message `s` (see `apply_window_with_cpt`); `wc` is the window in characters.
+fn cut_history(msgs: &mut Vec<Value>, first: usize, i: usize, s: usize, wc: usize, extra: &mut Vec<(&'static str, String)>) {
     let is_user = |k: &usize| msgs[*k]["role"] == "user";
     let next_user = (s..i).find(is_user).unwrap_or(i);
     let cut = if s == next_user && s < i { None } else { run_cut(msgs, first, s, next_user, next_user == i) };
@@ -984,7 +990,7 @@ fn run_cut(msgs: &[Value], first: usize, s: usize, end: usize, last: bool) -> Op
         dropped = dropped.min(steps.len() - 1);
     }
     let keep_start = steps.get(dropped)?.start;
-    let note = (dropped > 0).then(|| run_note(msgs, &steps[..dropped], dropped, steps.len()));
+    let note = (dropped > 0).then(|| run_note(msgs, &steps[..dropped], dropped));
     Some(RunCut { opener, keep_start, note })
 }
 
@@ -1057,7 +1063,14 @@ fn apply_run_window_with_cpt(
         return (total_steps, 0);
     }
     let block = (budget / 4).max(1);
-    let start_pos = (total - budget).div_ceil(block) * block;
+    cut_run(msgs, last_user, &steps, (total - budget).div_ceil(block) * block, extra)
+}
+
+/// Drop whole leading steps of the run after `last_user` until `start_pos` characters are gone; the newest step stays.
+fn cut_run(
+    msgs: &mut Vec<Value>, last_user: usize, steps: &[RunStep], start_pos: usize, extra: &mut Vec<(&'static str, String)>,
+) -> (usize, usize) {
+    let total_steps = steps.len();
     let (mut dropped_chars, mut dropped_steps) = (0usize, 0usize);
     while dropped_steps + 1 < total_steps && dropped_chars < start_pos {
         dropped_chars += steps[dropped_steps].chars;
@@ -1069,7 +1082,7 @@ fn apply_run_window_with_cpt(
 
     let run_start = last_user + 1;
     let keep_start = steps[dropped_steps].start;
-    let note = run_note(msgs, &steps[..dropped_steps], dropped_steps, total_steps);
+    let note = run_note(msgs, &steps[..dropped_steps], dropped_steps);
     append_note(msgs, last_user, &note);
     msgs.drain(run_start..keep_start);
     extra.push((
@@ -1079,7 +1092,44 @@ fn apply_run_window_with_cpt(
     (total_steps, dropped_steps)
 }
 
-fn run_note(msgs: &[Value], steps: &[RunStep], dropped: usize, total: usize) -> String {
+/// Apply `--ledger-window auto`'s cut, which runs through the history and the current run as one line (see `window`).
+/// `chars`: the message sizes the cut was made for. Returns (steps, dropped steps).
+fn apply_auto_cut(
+    msgs: &mut Vec<Value>, first: usize, chars: &[usize], cut: window::Cut, extra: &mut Vec<(&'static str, String)>,
+) -> (usize, usize) {
+    let Some(i) = msgs.iter().rposition(|m| m["role"] == "user").filter(|i| *i >= first) else { return (0, 0) };
+    let (mut acc, mut s) = (0usize, first);
+    while s < i && acc < cut.start {
+        acc += chars[s];
+        s += 1;
+    }
+    let mut steps = run_steps(msgs, i + 1);
+    for step in &mut steps {
+        step.chars = chars[step.start..step.end].iter().sum();
+    }
+    if acc >= cut.start || steps.len() < 2 {
+        if s > first {
+            // the message that opened a cut run stays on top of the window: 1/16 of it at most
+            cut_history(msgs, first, i, s, cut.size / 8, extra);
+        }
+        return (steps.len(), 0);
+    }
+    if i > first {
+        extra.push(("x-terrabeam-window", format!("0 of {} history messages sent", i - first)));
+    }
+    // a long question takes its room first, and the steps share the rest; a short one stays on the line, so that the cut is
+    // where it was when this run becomes history
+    let start = if chars[i] > cut.size / 8 {
+        window::cut(steps.iter().map(|step| step.chars).sum(), cut.size.saturating_sub(chars[i]), cut.moves).map_or(0, |c| c.start)
+    } else {
+        cut.start - acc
+    };
+    let done = if start > 0 { cut_run(msgs, i, &steps, start, extra) } else { (steps.len(), 0) };
+    msgs.drain(first..i);
+    done
+}
+
+fn run_note(msgs: &[Value], steps: &[RunStep], dropped: usize) -> String {
     let mut entries = Vec::new();
     for step in steps {
         let results: Vec<&Value> = msgs[step.start..step.end].iter().filter(|m| m["role"] == "tool").collect();
@@ -1128,7 +1178,8 @@ fn run_note(msgs: &[Value], steps: &[RunStep], dropped: usize, total: usize) -> 
         }
     }
 
-    let heading = format!("[terrabeam: to fit the context window, the first {dropped} of {total} steps you took since this message are not shown. They were:");
+    // no total here: it grows with every step, and a changed note makes the server read the whole run again
+    let heading = format!("[terrabeam: to fit the context window, the first {dropped} steps you took since this message are not shown. They were:");
     let mut first = entries.len();
     loop {
         if first == 0 {
@@ -1239,7 +1290,7 @@ impl Px {
             upstream, http: http_client(), eg, tables, format, k, model, served: None, mem, mem_k: 3, history: None, recorder: None,
             library_tool: false, toolset: Default::default(), max_steps: 6, harness: String::new(), cache: Mutex::new((HashMap::new(), VecDeque::new())),
             max_body: 256 << 20, tools: vec![], ledger: None, ledger_tool_context: None, sticky: Mutex::new(StickyCache::default()), kvdisk: None, window_cpt: WINDOW_CHARS_PER_TOKEN,
-            ledger_run_window: None,
+            ledger_run_window: None, auto_window: None,
             beamstore: None, sql_verify: false, stream_keepalive: Duration::from_secs(10), request_log: false,
             request_log_sink: Arc::new(|line| eprintln!("{line}")),
         }
@@ -1771,6 +1822,23 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         None
     };
     let tool_passthrough = tool_archive_bounds.is_some();
+    // the model-sized window: whether something has to go is known from the client's messages; the cut itself also counts
+    // the excerpts, this turn's and the earlier turns' that are sent again
+    let auto = px.auto_window.clone().filter(|_| !tool_passthrough && hdr(&headers, "x-ledger-window").is_none());
+    let auto_first = usize::from(v["messages"][0]["role"] == "system");
+    let auto_plan = async |v: &Value| match &auto {
+        Some(a) => {
+            let chars: Vec<usize> = v["messages"].as_array().into_iter().flatten().map(message_chars).collect();
+            if chars.len() <= auto_first {
+                return None;
+            }
+            a.plan(&px.http, &px.upstream, &format!("{user}|{session}"), v, auto_first, &chars).await.map(|cut| (cut, chars))
+        }
+        None => None,
+    };
+    let auto_cut = auto_plan(&v).await;
+    // with everything still in the prompt, excerpts of it would only repeat it (and change a turn the server has read)
+    let ledger_whole = auto.is_some() && auto_cut.is_none();
     let ledger_on = ledger_on && !tool_passthrough;
     if tool_passthrough {
         let (start, end) = tool_archive_bounds.unwrap();
@@ -1792,7 +1860,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
             let msgs = v["messages"].as_array().map(|m| m.as_slice()).unwrap_or(&[]);
             let text_bytes = msgs.iter().map(content_len).sum::<usize>();
             let opted_tool_archive = tool_focus.is_some();
-            if should_recall_ledger(text_bytes, lg.cfg.min_chars, opted_tool_archive) {
+            if should_recall_ledger(text_bytes, lg.cfg.min_chars, opted_tool_archive) && (!ledger_whole || opted_tool_archive) {
                 let key = format!("{user}|{session}");
                 // a bug in the ledger must not cost the user the answer: without excerpts then
                 let rec = tokio::task::block_in_place(|| {
@@ -1953,7 +2021,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         },
         None => px.ledger.as_ref().and_then(|l| l.cfg.window),
     };
-    let log_window = window.as_ref().map(|w| window_label(*w));
+    let log_window = window.as_ref().map(|w| window_label(*w)).or_else(|| auto.as_ref().map(|_| if auto_cut.is_some() { "auto-cut" } else { "auto" }.to_string()));
     let run_window = effective_run_window(
         hdr(&headers, "x-ledger-run-window"),
         px.ledger_run_window,
@@ -1975,6 +2043,12 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
     }
     let mut run_count = 0;
     let mut run_dropped = 0;
+    let mut auto_dropped = 0;
+    if auto_cut.is_some() {
+        if let (Some((cut, chars)), Some(messages)) = (auto_plan(&v).await, v.get_mut("messages").and_then(Value::as_array_mut)) {
+            auto_dropped = apply_auto_cut(messages, auto_first, &chars, cut, &mut extra).1;
+        }
+    }
     if let Some(messages) = v.get_mut("messages").and_then(Value::as_array_mut) {
         if let Some(last_user) = messages.iter().rposition(|m| m["role"] == "user") {
             run_count = run_steps(messages, last_user + 1).len();
@@ -1983,6 +2057,8 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
                     (run_count, run_dropped) = apply_run_window_with_cpt(messages, last_user, wt, px.window_cpt, &mut extra);
                 }
             }
+            run_count += auto_dropped;
+            run_dropped += auto_dropped;
         }
     }
     if !sources.is_empty() {
@@ -2960,6 +3036,63 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_window_only_extends_the_prompt_until_the_model_context_is_full() {
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = seen.clone();
+        // a server with 16K of context and 2 characters per token
+        let up = Router::new()
+            .route("/props", get(|| async { Json(json!({"default_generation_settings":{"n_ctx":16384}})) }))
+            .route("/tokenize", post(|Json(v): Json<Value>| async move {
+                Json(json!({"tokens": vec![1; v["content"].as_str().unwrap().len() / 2]}))
+            }))
+            .route("/v1/chat/completions", post(move |Json(v): Json<Value>| {
+                sink.lock().unwrap().push(v);
+                async { Json(json!({"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]})) }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, up).await.ok() });
+        let home = std::env::temp_dir().join(format!("tb-auto-window-e2e-{}", std::process::id()));
+        let mem = Arc::new(memory::Memory::open(&home, memory::Mode::Off));
+        let mut px = Px::new(format!("http://{upstream}"), None, vec![], inject::Format::Tablinum, 3, "test".into(), mem);
+        px.auto_window = Some(window::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(Arc::new(px))).await.ok() });
+
+        // four user turns, each followed by a 12-step agent run of about 1,000 characters a step
+        let mut messages = vec![json!({"role":"system","content":"You are a coding agent."})];
+        let client = reqwest::Client::new();
+        for turn in 0..4 {
+            messages.push(json!({"role":"user","content":format!("task {turn}")}));
+            for step in 0..12 {
+                client.post(format!("http://{proxy}/v1/chat/completions")).json(&json!({"messages":messages})).send().await.unwrap()
+                    .error_for_status().unwrap().bytes().await.unwrap();
+                let id = format!("t{turn}s{step}");
+                messages.push(json!({"role":"assistant","content":"","tool_calls":[{"id":id,"type":"function",
+                    "function":{"name":"read_file","arguments":format!("{{\"path\":\"{id}.rs\"}}")}}]}));
+                messages.push(json!({"role":"tool","tool_call_id":id,"content":format!("{id} {}", "x".repeat(1_000))}));
+            }
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 48);
+        let sent: Vec<&Vec<Value>> = seen.iter().map(|v| v["messages"].as_array().unwrap()).collect();
+        let size = |m: &[Value]| m.iter().map(message_chars).sum::<usize>();
+        let moved = sent.windows(2).filter(|w| w[1].len() < w[0].len() || w[1][..w[0].len()] != w[0][..]).count();
+        // 49,000 characters through a window of about 23,000 that moves by a quarter
+        assert!((4..=6).contains(&moved), "the cut moves by blocks, not with every request: {moved} of 47");
+        for (k, m) in sent.iter().enumerate() {
+            assert!(size(m) / 2 < 16_384 - 2_048, "request {k} leaves room for the answer: {} characters", size(m));
+            assert_eq!(m[0]["role"], "system");
+            assert!(m.iter().any(|m| m["role"] == "user" && history::text_of(m).starts_with(&format!("task {}", k / 12))), "request {k} keeps its task");
+        }
+        // everything goes out while it fits
+        let whole = sent.iter().take_while(|m| !m.iter().any(|m| history::text_of(m).contains("[terrabeam:"))).count();
+        assert!(whole >= 20, "{whole}");
+        assert_eq!(sent[whole - 1].len(), 2 + (whole - 1) / 12 + 2 * (whole - 1), "system, tasks and every step");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn run_window_trims_upstream_request_and_reports_note_header_and_log() {
         let seen = Arc::new(Mutex::new(None::<Value>));
         let seen_headers = Arc::new(Mutex::new(None::<bool>));
@@ -3006,7 +3139,7 @@ mod tests {
         let upstream_body = seen.lock().unwrap().clone().unwrap();
         let forwarded = upstream_body["messages"].as_array().unwrap();
         assert_eq!(forwarded.len(), 3, "user message plus the final assistant/tool step");
-        assert!(forwarded[0]["content"].as_str().unwrap().contains("first 2 of 3 steps"));
+        assert!(forwarded[0]["content"].as_str().unwrap().contains("first 2 steps"));
         assert_eq!(forwarded[1]["tool_calls"][0]["id"], "call-2");
         assert_eq!(forwarded[2]["tool_call_id"], "call-2");
         assert_eq!(*seen_headers.lock().unwrap(), Some(false), "the private request header is stripped upstream");
@@ -4360,7 +4493,7 @@ mod tests {
         assert_eq!(sent[0], history[0]);
         let task = sent[1]["content"].as_str().unwrap();
         assert!(task.starts_with("Fix the parser.\n\n[terrabeam: to fit the context window, the first "), "{task}");
-        assert!(task.contains("first 13 of 21 steps") && task.contains("read_file {\"path\":\"s12b.rs\"} -> 2000 chars"), "{task}");
+        assert!(task.contains("first 13 steps") && task.contains("read_file {\"path\":\"s12b.rs\"} -> 2000 chars"), "{task}");
         assert_eq!(sent[2]["role"], "assistant", "the kept part starts at a whole step");
         let kept = &sent[2..sent.len() - 1];
         assert_eq!(kept, &history[history.len() - kept.len()..], "the newest steps are sent as they are");
@@ -4375,7 +4508,7 @@ mod tests {
         let mut history = vec![json!({"role": "user", "content": "Fix the parser."})];
         history.extend(agent_steps("s", 3, 58_000));
         let (sent, header) = windowed(&history, "Go on.", 16_384);
-        assert!(sent[0]["content"].as_str().unwrap().contains("the first 2 of 3 steps"));
+        assert!(sent[0]["content"].as_str().unwrap().contains("the first 2 steps"));
         assert_eq!(&sent[1..4], &history[7..], "the newest step stays though it is over the window");
         assert_eq!(header.unwrap(), "4 of 10 history messages sent");
         // one step only: nothing to drop but the run is not wiped
@@ -4459,7 +4592,7 @@ mod tests {
         assert_eq!(steps.len(), 2);
         assert_eq!((steps[0].start, steps[0].end), (1, 5), "parallel results share their assistant step");
         assert_eq!((steps[1].start, steps[1].end), (5, 7), "tool messages follow the preceding assistant");
-        let note = run_note(&messages, &steps[..1], 1, 2);
+        let note = run_note(&messages, &steps[..1], 1);
         assert!(note.contains("{\"path\":\"a\"} -> 8 chars: \"result a\""), "{note}");
         assert!(note.contains("{\"path\":\"b\"} -> 8 chars: \"result b\""), "{note}");
         assert!(note.contains("{\"path\":\"c\"} -> 8 chars: \"result c\""), "{note}");
@@ -4476,7 +4609,7 @@ mod tests {
             json!({"role":"assistant","content":"keep"}),
         ];
         let long_steps = run_steps(&long_messages, 1);
-        let long_note = run_note(&long_messages, &long_steps[..1], 1, 2);
+        let long_note = run_note(&long_messages, &long_steps[..1], 1);
         assert!(long_note.contains("172 chars: "), "{long_note}");
         assert!(long_note.contains("…\""), "the result line is cut and JSON-quoted: {long_note}");
 
@@ -4522,6 +4655,55 @@ mod tests {
     }
 
     #[test]
+    fn auto_cut_keeps_a_long_task_message_inside_the_window() {
+        let step = |n: usize| json!({"role":"assistant","content":format!("step {n} {}", "x".repeat(1_000))});
+        let run = |task: usize| {
+            let mut m = vec![json!({"role":"user","content":"t".repeat(task)})];
+            m.extend((0..60).map(step));
+            m
+        };
+        let apply = |mut m: Vec<Value>, size: usize| {
+            let chars: Vec<usize> = m.iter().map(message_chars).collect();
+            let cut = window::cut(chars.iter().sum(), size, 2).unwrap();
+            apply_auto_cut(&mut m, 0, &chars, cut, &mut Vec::new());
+            m
+        };
+        let size = |m: &[Value]| m.iter().map(message_chars).sum::<usize>();
+        // the current run: its task is never shortened, so it counts
+        let m = apply(run(20_000), 40_000);
+        assert!(history::text_of(&m[0]).starts_with(&"t".repeat(20_000)));
+        assert!(m.len() > 10, "at least half of the room left goes to the newest steps: {}", m.len());
+        assert!(size(&m) <= 40_000 + 4_200, "{}", size(&m));
+        // an earlier run: its task is shortened
+        let mut m = run(30_000);
+        m.push(json!({"role":"user","content":"next"}));
+        let m = apply(m, 40_000);
+        assert_eq!(m.last().unwrap()["content"], "next");
+        assert!(size(&m) <= 40_000 + 40_000 / 16 + 4_400, "{}", size(&m));
+    }
+
+    #[test]
+    fn run_window_note_stays_the_same_until_the_cut_moves() {
+        // 4-character steps in a 160-character window: the cut moves once per 10 steps
+        let request = |steps: usize| {
+            let mut messages = vec![json!({"role":"user","content":"task"})];
+            messages.extend((0..steps).map(|n| json!({"role":"assistant","content":format!("s{n:03}")})));
+            let mut extra = Vec::new();
+            let (_, dropped) = apply_run_window_with_cpt(&mut messages, 0, 160, 1, &mut extra);
+            (dropped, messages)
+        };
+        let mut compared = 0;
+        for steps in 41..120 {
+            let ((d1, before), (d2, after)) = (request(steps), request(steps + 1));
+            if d1 > 0 && d1 == d2 {
+                compared += 1;
+                assert_eq!(before[..], after[..before.len()], "one more step must only extend the prompt ({steps} steps)");
+            }
+        }
+        assert!(compared > 50, "{compared}");
+    }
+
+    #[test]
     fn run_window_keeps_a_single_oversized_last_step() {
         let mut messages = vec![json!({"role":"user","content":"go"}), json!({"role":"assistant","content":"x".repeat(2_000)})];
         let mut extra = Vec::new();
@@ -4563,7 +4745,7 @@ mod tests {
         let stats = apply_run_window_with_cpt(&mut first, 0, 1, 1, &mut extra);
         let note = first[0]["content"].as_str().unwrap();
         assert_eq!(stats, (2, 1));
-        assert!(note.contains("first 1 of 2 steps"));
+        assert!(note.contains("first 1 steps"));
         assert!(note.contains("said: \"I read the file and found the parser.\""));
 
         let mut repeated = base.clone();
