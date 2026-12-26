@@ -80,6 +80,8 @@ struct Measured {
     tenths: usize,
     /// size of the conversation when it was measured
     chars: usize,
+    /// something was dropped: from here on a new value would move the cut
+    cut: bool,
 }
 
 #[derive(Default)]
@@ -148,16 +150,29 @@ impl Auto {
         if total + PER_MESSAGE * chars.len() <= tokens {
             return None;
         }
-        let tenths = self.tenths(http, upstream, session, body, first, total).await;
-        cut(total, tokens * tenths / 10, facts.moves())
+        let plan = |m: Measured| cut(total, tokens * m.tenths / 10, facts.moves());
+        let mut m = self.measure(http, upstream, session, body, first, total, false).await;
+        if plan(m).is_some() && !m.cut {
+            // the first cut: on this conversation as it is now, not on how it began
+            if m.chars != total {
+                m = self.measure(http, upstream, session, body, first, total, true).await;
+            }
+            if plan(m).is_some() {
+                if let Some(kept) = self.sessions.lock().unwrap().get_mut(session) {
+                    kept.cut = true;
+                }
+            }
+        }
+        plan(m)
     }
 
-    /// Characters per token of this conversation, in tenths. Kept per session, and only ever lowered, because a new value
-    /// moves the cut.
-    async fn tenths(&self, http: &reqwest::Client, upstream: &str, session: &str, body: &Value, first: usize, total: usize) -> usize {
+    /// Characters per token of this conversation. Kept per session; once something was dropped it is only ever lowered,
+    /// because a new value moves the cut.
+    #[allow(clippy::too_many_arguments)]
+    async fn measure(&self, http: &reqwest::Client, upstream: &str, session: &str, body: &Value, first: usize, total: usize, again: bool) -> Measured {
         let old = self.sessions.lock().unwrap().get(session).copied().filter(|m| total >= m.chars / 2);
-        if let Some(m) = old.filter(|m| total <= m.chars + m.chars / 8) {
-            return m.tenths;
+        if let Some(m) = old.filter(|m| !again && total <= m.chars + m.chars / 8) {
+            return m;
         }
         let texts: Vec<String> = body["messages"].as_array().into_iter().flatten().skip(first).map(message_text).collect();
         // the older half may be prose and the newer half, which stays, dense tables: the denser one counts
@@ -169,13 +184,15 @@ impl Auto {
             // no tokenizer: the same careful 2 as --ledger-window-cpt
             _ => old.map_or(20, |m| m.tenths),
         };
-        let tenths = old.map_or(new, |m| m.tenths.min(new));
+        let cut = old.is_some_and(|m| m.cut);
+        let tenths = old.filter(|m| m.cut).map_or(new, |m| m.tenths.min(new));
+        let measured = Measured { tenths, chars: total, cut };
         let mut sessions = self.sessions.lock().unwrap();
         if sessions.len() >= MAX_SESSIONS && !sessions.contains_key(session) {
             sessions.clear();
         }
-        sessions.insert(session.to_string(), Measured { tenths, chars: total });
-        tenths
+        sessions.insert(session.to_string(), measured);
+        measured
     }
 }
 
@@ -386,6 +403,48 @@ mod tests {
             assert_eq!(changed, 9 * moves, "one move per 1/{moves} of the window");
         }
         assert_eq!(cut(10_000, 10_000, 2), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dense_start_does_not_shrink_the_window_for_good() {
+        // '#' is one token, everything else four characters per token
+        fn tokens(t: &str) -> usize {
+            let dense = t.matches('#').count();
+            dense + (t.len() - dense) / 4
+        }
+        use axum::routing::{get, post};
+        let up = axum::Router::new()
+            .route("/props", get(|| async { axum::Json(serde_json::json!({"default_generation_settings":{"n_ctx":16384}})) }))
+            .route("/tokenize", post(|axum::Json(v): axum::Json<Value>| async move {
+                axum::Json(serde_json::json!({"tokens": vec![1; tokens(v["content"].as_str().unwrap())]}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, up).await.ok() });
+
+        let (auto, http) = (Auto::default(), reqwest::Client::new());
+        let mut messages = vec![serde_json::json!({"role":"user","content":"#".repeat(6_000)})];
+        let (mut whole, mut last) = (0, 0);
+        for _ in 0..60 {
+            let texts: Vec<String> = messages.iter().map(message_text).collect();
+            let chars: Vec<usize> = texts.iter().map(String::len).collect();
+            let total: usize = chars.iter().sum();
+            match auto.plan(&http, &upstream, "s", &serde_json::json!({"messages": messages}), 0, &chars).await {
+                None => {
+                    assert_eq!(last, 0, "never back to the whole conversation");
+                    assert!(tokens(&texts.concat()) <= budget(16_384, 0));
+                    whole = total;
+                }
+                Some(c) => {
+                    assert!(c.start >= last, "{} {last}", c.start);
+                    last = c.start;
+                }
+            }
+            messages.push(serde_json::json!({"role":"assistant","content":"a".repeat(800)}));
+        }
+        // 6,000 dense tokens leave room for about 19,000 more characters; by the first measurement it would be 10,000
+        assert!(whole >= 22_000, "{whole}");
+        assert!(last > 0);
     }
 
     #[test]
