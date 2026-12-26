@@ -1892,16 +1892,19 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
                 }
             }
             let mut turn_text: Option<String> = None;
+            let key = sticky_key(&scope, pfx.fp(), &text);
             if !srcs.is_empty() {
+                // the same tag for every request of this turn: an agent run sends its question again with each step
+                let nonce = inject::nonce_for(key);
                 // the conversation's own excerpts (no library passage, no memory note) get the conversation tail when configured
                 let conv_only = srcs.iter().all(|s| s.table == "conversation");
                 let tail = injection_tail(tool_focus.is_some(), conv_only, px.ledger.as_ref().map(|l| l.cfg.tail));
                 turn_text = Some(if already_enriched {
                     let question = question_with_tool_warning(px.format, &q, tool_focus.is_some());
-                    let appended = inject::render_with(px.format, &question, &srcs, &inject::new_nonce(), tail);
+                    let appended = inject::render_with(px.format, &question, &srcs, &nonce, tail);
                     format!("{text}\n\n{appended}")
                 } else {
-                    compose_retrieval(px.format, &text, &q, &srcs, &inject::new_nonce(), tail, tool_focus.is_some())
+                    compose_retrieval(px.format, &text, &q, &srcs, &nonce, tail, tool_focus.is_some())
                 });
                 sources = hits.iter().map(|h| format!("{}:{}", h.table, h.pid)).collect();
             }
@@ -1930,7 +1933,6 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
                 }
             }
             if let Some(final_turn) = turn_text {
-                let key = sticky_key(&scope, pfx.fp(), &text);
                 active_sticky.insert(key);
                 px.sticky.lock().unwrap().insert(&scope, key, Arc::new(final_turn.clone()), &active_sticky);
                 if let Some(msgs) = v.get_mut("messages").and_then(|m| m.as_array_mut()) {
@@ -3785,6 +3787,53 @@ mod tests {
         let warning = rendered.find(TOOL_SOURCES_WARNING).unwrap();
         let assignment = rendered.find("Prepare the reconciliation.").unwrap();
         assert!(source_end < warning && warning < assignment, "{rendered}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ledger_excerpts_stay_the_same_through_an_agent_run() {
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = seen.clone();
+        let up = Router::new().route("/v1/chat/completions", post(move |Json(v): Json<Value>| {
+            sink.lock().unwrap().push(v);
+            async { Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]})) }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, up).await.ok() });
+        let home = std::env::temp_dir().join(format!("tb-stable-tag-{}", std::process::id()));
+        let mem = Arc::new(memory::Memory::open(&home, memory::Mode::Off));
+        let mut px = Px::new(format!("http://{upstream}"), None, vec![], inject::Format::Sources, 3, "m".into(), mem);
+        px.ledger = Some(Arc::new(ledger::Ledger::new(
+            ledger::Cfg { mode: ledger::Mode::Auto, min_chars: 100, rerank: false, ..Default::default() }, None, None,
+        )));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(Arc::new(px))).await.ok() });
+
+        let mut messages = vec![
+            json!({"role":"user","content":"The deploy code of service alpha is 48213. Please keep it in mind for later."}),
+            json!({"role":"assistant","content":"Noted: the deploy code of service alpha is 48213."}),
+            json!({"role":"user","content":"What is the deploy code of service alpha? Check the files too."}),
+        ];
+        let client = reqwest::Client::new();
+        let send = |session: &'static str, messages: &[Value]| {
+            client.post(format!("http://{proxy}/v1/chat/completions")).header("x-session-id", session).json(&json!({"messages": messages})).send()
+        };
+        for step in 0..3 {
+            send("one", &messages).await.unwrap().error_for_status().unwrap().bytes().await.unwrap();
+            messages.push(json!({"role":"assistant","content":"","tool_calls":[{"id":format!("c{step}"),"type":"function","function":{"name":"read_file","arguments":"{}"}}]}));
+            messages.push(json!({"role":"tool","tool_call_id":format!("c{step}"),"content":format!("file {step}")}));
+        }
+        send("two", &messages).await.unwrap().error_for_status().unwrap().bytes().await.unwrap();
+        let seen = seen.lock().unwrap();
+        let sent: Vec<&Vec<Value>> = seen.iter().map(|v| v["messages"].as_array().unwrap()).collect();
+        let question = history::text_of(&sent[0][2]);
+        assert!(question.contains("<source n=\"") && question.contains("48213"), "{question}");
+        for k in 1..3 {
+            assert_eq!(sent[k][..sent[k - 1].len()], sent[k - 1][..], "step {k} only extends the prompt");
+        }
+        // still a secret: another conversation gets another tag
+        assert_ne!(history::text_of(&sent[3][2]), question);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
