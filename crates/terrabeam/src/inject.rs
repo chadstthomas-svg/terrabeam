@@ -179,6 +179,19 @@ pub fn replace_text(messages: &mut [Value], i: usize, new_text: String) {
 pub fn new_nonce() -> String {
     let mut b = [0u8; 4];
     getrandom::fill(&mut b).ok();
+    nonce_text(b)
+}
+
+/// The nonce of one user turn. Passages cannot guess it (it depends on a secret of this process), but it is the same each time
+/// the turn is sent: a new one would change the prompt there, and the server would read everything after it again.
+pub fn nonce_for(turn: u64) -> String {
+    use std::hash::BuildHasher;
+    static SECRET: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
+    let h = SECRET.get_or_init(Default::default).hash_one(turn).to_le_bytes();
+    nonce_text([h[0], h[1], h[2], h[3]])
+}
+
+fn nonce_text(b: [u8; 4]) -> String {
     let s: String = b.iter().map(|x| format!("{:0>2}", radix36(*x as u32))).collect();
     s.chars().take(6).collect()
 }
