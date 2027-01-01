@@ -166,8 +166,9 @@ pub struct HarnessArgs {
     #[arg(long, value_enum)]
     pub ledger_tail: Option<ledger::Tail>,
     /// sliding window: send only the most recent part of the history (tokens, e.g. 64K) plus excerpts from all of it;
-    /// per request: header X-Ledger-Window (0 = excerpts only) [default: the whole history]
-    #[arg(long, value_parser = check_ctx)]
+    /// per request: header X-Ledger-Window (0 = excerpts only). auto: as much as the running model's context holds, asked from
+    /// the server; nothing is dropped and no excerpts are added before that [default: the whole history]
+    #[arg(long, value_name = "TOKENS|auto|max", value_parser = check_ledger_window)]
     pub ledger_window: Option<String>,
     /// window the agent's work since its latest user message (tokens, e.g. 64K), or off; per request: X-Ledger-Run-Window
     /// [default: the effective --ledger-window value, off when that window is 0 or absent]
@@ -429,6 +430,7 @@ pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)
         px.harness.push_str(&format!(";mem_k={mem_k}"));
     }
     px.ledger = ledger;
+    px.auto_window = h.ledger_window.as_deref().is_some_and(is_auto).then(crate::window::new);
     px.window_cpt = h.ledger_window_cpt.unwrap_or(2).max(1);
     px.ledger_run_window = h.ledger_run_window.as_deref().and_then(proxy::parse_run_window_setting);
     if let Some(want) = spec.and_then(|s| s.id.as_deref()) {
@@ -1793,6 +1795,14 @@ pub enum CtxArg {
 
 fn check_ctx(s: &str) -> std::result::Result<String, String> {
     parse_ctx(s).map(|_| s.to_string())
+}
+
+fn is_auto(s: &str) -> bool {
+    s.trim().eq_ignore_ascii_case("auto")
+}
+
+fn check_ledger_window(s: &str) -> std::result::Result<String, String> {
+    if is_auto(s) { Ok(s.to_string()) } else { check_ctx(s) }
 }
 
 fn check_ledger_run_window(s: &str) -> std::result::Result<String, String> {

@@ -66,11 +66,30 @@ The URL may have a trailing `/` or `/v1`; the proxy removes either. The help tex
 | `--no-engram`, `--pack`, `--engram-root`, `--tables`, `--k` | the engram library |
 | `--library-tool`, `--no-library-tool`, `--max-steps` (default 6) | the library tool loop |
 | `--ledger off\|auto\|tool\|both` | session ledger (default: the manifest's setting, else off) |
+| `--ledger-window <tokens>\|auto` | send only the recent part of a long conversation (default: all of it). `auto` sizes it from the running model, see below |
 | `--record <dir>` | write every exchange to `<dir>/exchanges-<day>.jsonl`; local only |
 | `--max-body-mb <n>` (default 256) | largest request body |
 | `--no-mem-rerank` | do not re-rank memory with the cross-encoder |
 
 Keep-reasoning is on for `run` and off for `proxy` by default (`--keep-reasoning` turns it on).
+
+### A window sized from the model: `--ledger-window auto`
+
+A fixed window that is smaller than the model's context drops messages the model could have kept, and every move of the window
+makes the server read what is left again. With `auto` the proxy asks the server for its context size (`/props` on llama.cpp,
+`max_model_len` in `/v1/models` on vLLM and SGLang), leaves room for the answer and the tool list, and measures long
+conversations with llama.cpp's `/tokenize` instead of assuming 2 characters per token.
+
+- While the conversation fits, it goes out untouched: each request only extends the previous one, so the prompt cache holds.
+  Ledger excerpts are added only once something had to be dropped.
+- When it no longer fits, one cut runs through the history and the current agent run together.
+- If the server's GGUF file is on this machine, the proxy reads which layers keep every token (attention) and which keep only
+  a running state (Mamba, gated delta nets). A running state cannot be taken back to an earlier point, so for those models the
+  window moves by half its size instead of a quarter: rarer re-reads, with a shorter history right after each move. Expert
+  layers keep nothing per token and do not matter here.
+
+The log shows `window=auto` while everything is sent and `window=auto-cut` after that. `X-Ledger-Window` still overrides it per
+request. A server that reports no context size gets the whole history, and the proxy says so once.
 
 ## Commands
 
